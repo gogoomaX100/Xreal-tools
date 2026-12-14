@@ -156,6 +156,9 @@ class MainActivity : AppCompatActivity(), EyeCaptureService.StateListener, EyeCa
         setContentView(R.layout.activity_main)
 
         statusText = findViewById(R.id.statusText)
+        statusText.setOnClickListener {
+            EyeCaptureService.getInstance()?.saveReplayNow("화면 터치 수동 저장")
+        }
         statusDot = findViewById(R.id.statusDot)
         accessibilityDot = findViewById(R.id.accessibilityDot)
         countdownText = findViewById(R.id.countdownText)
