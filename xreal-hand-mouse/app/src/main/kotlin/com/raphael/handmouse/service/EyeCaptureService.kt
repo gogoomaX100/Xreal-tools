@@ -22,6 +22,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -31,7 +32,6 @@ import com.raphael.handmouse.capture.GlassesConnection
 import com.raphael.handmouse.capture.HevcNal
 import com.raphael.handmouse.capture.UvcCameraHelper
 import com.raphael.handmouse.replay.H265CircularBuffer
-import com.raphael.handmouse.replay.XrealButtonListener
 import com.raphael.handmouse.tracking.HandTracker
 import com.raphael.handmouse.util.CameraScanRetryPolicy
 import com.raphael.handmouse.util.Prefs
@@ -43,11 +43,6 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * XREAL One Pro Eye 카메라 3분 블랙박스 서비스.
- * - 기존 손가락 트래킹(MediaPipe) 및 실시간 디코딩 부하를 완전히 제거하고
- * - H.265/MJPEG 원본 패킷만 RAM 3분 링 버퍼에 쌓다가 버튼 입력 시 갤러리(Movies/XrealReplay)에 MP4 저장.
- */
 class EyeCaptureService : Service() {
 
     companion object {
@@ -58,6 +53,7 @@ class EyeCaptureService : Service() {
         private const val NOTIF_ID_SAVED = 2
         private const val NOTIF_ID_USB_DETACHED = 3
         private const val ACTION_CAMERA_USB_PERMISSION = "com.raphael.handmouse.CAMERA_USB_PERMISSION"
+        const val ACTION_SAVE_REPLAY = "com.raphael.handmouse.ACTION_SAVE_REPLAY"
         private const val CAMERA_SCAN_RETRY_DELAY_MS = 2000L
         private const val DETACH_NOTIFY_GRACE_MS = 5000L
         private const val MAX_STREAM_RESTART_ATTEMPTS = 6
@@ -144,10 +140,8 @@ class EyeCaptureService : Service() {
     private lateinit var glassesConnection: GlassesConnection
     private lateinit var uvcCameraHelper: UvcCameraHelper
 
-    // 3분 블랙박스 핵심 컴포넌트
     private val replayBuffer = H265CircularBuffer()
     private val hevcNal = HevcNal()
-    private var buttonListener: XrealButtonListener? = null
     private val saveExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "ReplayMp4Saver") }
     private val isSaving = AtomicBoolean(false)
 
@@ -275,6 +269,10 @@ class EyeCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_SAVE_REPLAY) {
+            saveReplayNow("상단 알림창 버튼")
+            return START_STICKY
+        }
         try {
             startForeground(
                 NOTIF_ID,
@@ -311,19 +309,16 @@ class EyeCaptureService : Service() {
         }
     }
 
-    fun refreshForegroundServiceTypes() {
-        // 블랙박스 전용 모드에서는 마이크 권한이 불필요하므로 no-op 유지
-    }
+    fun refreshForegroundServiceTypes() {}
 
-    /**
-     * 현재 RAM 링 버퍼에 쌓인 최근 최대 3분 영상을 MP4로 추출해 갤러리(Movies/XrealReplay)에 저장.
-     */
     fun saveReplayNow(triggerSource: String = "수동 저장") {
         if (!isSaving.compareAndSet(false, true)) {
+            showToast("이미 블랙박스 영상을 MP4로 변환 중입니다...")
             log("이미 블랙박스 영상 저장 중입니다...")
             return
         }
         val bufferedSec = replayBuffer.getBufferedSeconds()
+        showToast("[$triggerSource] 최근 ${bufferedSec}초 영상 저장 시작 (잠시 대기)...")
         log("[$triggerSource] 최근 ${bufferedSec}초 블랙박스 영상 저장 시작...")
 
         saveExecutor.execute {
@@ -334,6 +329,7 @@ class EyeCaptureService : Service() {
 
                 val muxed = replayBuffer.dumpToMp4(tempFile)
                 if (!muxed || !tempFile.exists() || tempFile.length() == 0L) {
+                    showToast("저장 실패: 버퍼에 영상이 아직 부족합니다.")
                     log("저장 실패: 버퍼에 아직 충분한 영상 프레임이 쌓이지 않았습니다.")
                     tempFile.delete()
                     return@execute
@@ -343,16 +339,25 @@ class EyeCaptureService : Service() {
                 tempFile.delete()
 
                 if (savedUri != null) {
+                    showToast("저장 완료! 갤러리 Movies/XrealReplay/$fileName")
                     log("저장 완료! 갤러리 Movies/XrealReplay/$fileName (${bufferedSec}초)")
                     notifySaved(fileName, bufferedSec)
                 } else {
+                    showToast("갤러리(MediaStore) 파일 기록 실패")
                     log("갤러리(MediaStore) 파일 기록 실패")
                 }
             } catch (e: Exception) {
+                showToast("영상 저장 오류: ${e.message}")
                 log("영상 저장 중 오류: ${e.message}")
             } finally {
                 isSaving.set(false)
             }
+        }
+    }
+
+    private fun showToast(msg: String) {
+        handler.post {
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -391,12 +396,6 @@ class EyeCaptureService : Service() {
         reconnectNudgeSent = false
         if (freshBudget) streamRestartAttempts = 0
 
-        buttonListener?.stop()
-        buttonListener = XrealButtonListener(
-            onPacketLogged = { msg -> log(msg) },
-            onButtonTriggered = { saveReplayNow("안경 물리 버튼") }
-        ).apply { start() }
-
         setState(PipelineState.CONNECTING_HID, "XREAL 안경 연결 중...")
         glassesConnection.start()
     }
@@ -407,9 +406,6 @@ class EyeCaptureService : Service() {
 
         controlHandler.removeCallbacks(findCameraRunnable)
         controlHandler.removeCallbacks(streamRestartRunnable)
-
-        buttonListener?.stop()
-        buttonListener = null
 
         uvcCameraHelper.stopStream()
         glassesConnection.stop()
@@ -597,11 +593,19 @@ class EyeCaptureService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val saveIntent = Intent(this, EyeCaptureService::class.java).apply {
+            action = ACTION_SAVE_REPLAY
+        }
+        val savePendingIntent = PendingIntent.getService(
+            this, 10, saveIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
             .setContentTitle("XREAL 3분 블랙박스")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_save, "지금 3분 저장", savePendingIntent)
             .setOngoing(true)
             .build()
     }
