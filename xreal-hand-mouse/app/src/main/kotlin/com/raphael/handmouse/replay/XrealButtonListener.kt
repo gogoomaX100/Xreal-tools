@@ -8,12 +8,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * XREAL One Pro 제어 소켓(169.254.2.1:52999)에 연결해
- * 물리 버튼 이벤트를 감지하는 백그라운드 리스너.
+ * 안경 물리 버튼 클릭 패킷을 백그라운드에서 감지하는 리스너.
  */
 class XrealButtonListener(
     private val host: String = "169.254.2.1",
     private val port: Int = 52999,
-    private val onRawPacket: (ByteArray) -> Unit = {},
+    private val onPacketLogged: (String) -> Unit = {},
     private val onButtonTriggered: () -> Unit
 ) {
     private val running = AtomicBoolean(false)
@@ -42,46 +42,44 @@ class XrealButtonListener(
             try {
                 socket = Socket()
                 socket.connect(InetSocketAddress(host, port), 3000)
-                Log.i(TAG, "Connected to XREAL control socket $host:$port")
+                Log.i(TAG, "XREAL 버튼 소켓 연결됨 ($host:$port)")
+                onPacketLogged("안경 버튼 리스너 연결됨 ($host:$port)")
 
                 val input: InputStream = socket.getInputStream()
                 while (running.get()) {
                     val read = input.read(buffer)
                     if (read <= 0) break
                     val packet = buffer.copyOf(read)
-                    onRawPacket(packet)
+                    val hex = packet.joinToString(" ") { "%02X".format(it) }
+                    val text = runCatching { String(packet, Charsets.UTF_8).trim() }.getOrDefault("")
+                    Log.d(TAG, "RX(${packet.size}): $hex | $text")
+                    onPacketLogged("안경 소켓 RX: $text ($hex)")
 
-                    if (isButtonEvent(packet)) {
+                    if (isButtonEvent(text)) {
                         val now = System.currentTimeMillis()
-                        if (now - lastTriggerMs > 1500L) {
+                        if (now - lastTriggerMs > 2000L) {
                             lastTriggerMs = now
                             onButtonTriggered()
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Socket error, retrying in 2s: ${e.message}")
                 try {
-                    Thread.sleep(2000)
+                    Thread.sleep(2500)
                 } catch (_: InterruptedException) {
                     break
                 }
             } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
+                runCatching { socket?.close() }
             }
         }
     }
 
-    private fun isButtonEvent(packet: ByteArray): Boolean {
-        val hex = packet.joinToString(" ") { "%02X".format(it) }
-        Log.d(TAG, "RX(${packet.size}): $hex")
-        val text = runCatching { String(packet, Charsets.UTF_8) }.getOrDefault("")
+    private fun isButtonEvent(text: String): Boolean {
         return text.contains("button", ignoreCase = true) ||
             text.contains("key", ignoreCase = true) ||
-            text.contains("click", ignoreCase = true)
+            text.contains("click", ignoreCase = true) ||
+            text.contains("press", ignoreCase = true)
     }
 
     companion object {
