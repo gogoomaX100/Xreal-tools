@@ -6,280 +6,66 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.hardware.usb.UsbManager
-import android.media.Image
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.framework.image.ByteBufferImageBuilder
-import com.google.mediapipe.framework.image.MPImage
-import com.raphael.handmouse.BuildConfig
 import com.raphael.handmouse.MainActivity
 import com.raphael.handmouse.R
 import com.raphael.handmouse.capture.GlassesConnection
-import com.raphael.handmouse.capture.HevcDecoder
-import com.raphael.handmouse.capture.MjpegDecoder
+import com.raphael.handmouse.capture.HevcNal
 import com.raphael.handmouse.capture.UvcCameraHelper
-import com.raphael.handmouse.glasses.GlassesTransport
-import com.raphael.handmouse.glasses.KotlinGlassesProtocol
-import com.raphael.handmouse.tracking.FrameConverter
+import com.raphael.handmouse.replay.H265CircularBuffer
+import com.raphael.handmouse.replay.XrealButtonListener
 import com.raphael.handmouse.tracking.HandTracker
-import com.raphael.handmouse.tracking.RgbaBufferRing
 import com.raphael.handmouse.util.CameraScanRetryPolicy
 import com.raphael.handmouse.util.Prefs
-import com.raphael.handmouse.util.ThermalMonitor
 import java.io.File
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground service (`connectedDevice`) que orquestra o pipeline de captura + tracking:
- * [GlassesConnection] (ativação HID) → [UvcCameraHelper] (bulk UVC, thread própria) →
- * [HevcDecoder] (MediaCodec em modo ByteBuffer, thread própria; entrega a `Image` YUV_420_888
- * via [HevcDecoder.FrameListener]) → [FrameConverter] (downscale + RGBA) → [HandTracker]
- * (MediaPipe LIVE_STREAM/GPU).
- *
- * ## Decode em modo ByteBuffer (fix de crash em hardware — 2026-07-22, S25)
- * A abordagem anterior (Tarefa 3) fazia o `HevcDecoder` renderizar para o `Surface` de um
- * `ImageReader` (YUV_420_888) possuído por este serviço, e o `OnImageAvailableListener` rodava o
- * pipeline por frame na `HandlerThread` do [HandTracker]. Isso crashava na 1ª frame real em
- * hardware: o decoder HEVC da Samsung, via Surface→ImageReader, entrega buffers comprimidos
- * (AFBC) NÃO mapeáveis pra CPU — mesmo com `HardwareBuffer.USAGE_CPU_READ_OFTEN` (ignorado pela
- * Samsung nesse caminho) — e `image.planes` aborta o processo no CheckJNI
- * (`Image_createSurfacePlanes`, "non-zero capacity for nullptr pointer"). Ver Javadoc de
- * [HevcDecoder] ("Por que ByteBuffer e não Surface/ImageReader").
- *
- * Correção: eliminado o `ImageReader` e o caminho Surface. O [HevcDecoder] decodifica em modo
- * ByteBuffer (`COLOR_FormatYUV420Flexible`, `surface = null`) e lê cada frame via
- * `MediaCodec.getOutputImage()` (planos CPU-legíveis garantidos), entregando a `Image` a um
- * [HevcDecoder.FrameListener] ([decoderFrameListener]) chamado SÍNCRONO na **thread do decoder**
- * (não mais na `HandlerThread` do [HandTracker]). Esse listener roda o pipeline inteiro por
- * frame (throttle → conversão → `detectAsync` → preview). O preview visual é um `ImageView`
- * (na Activity) atualizado com o MESMO frame já convertido pra RGBA — uma conversão só,
- * reaproveitada pro MediaPipe E pro preview, às custas de mostrar a imagem já no tamanho
- * reduzido (768x576) em vez da resolução nativa; aceitável pra uma tela de debug (brief permite
- * essa simplificação explicitamente).
- *
- * Efeito colateral (bom): a decodificação não depende da Activity estar visível — o pipeline é
- * do serviço, então roda mesmo em background (a Activity só se inscreve como [TrackingListener]
- * pra exibir o debug).
- *
- * A Activity conecta/desconecta via singleton ([getInstance]) e recebe estado/frames/
- * resultados via [StateListener] e [TrackingListener].
- *
- * ## Múltiplos [TrackingListener] (Tarefa 4)
- * Até a Tarefa 3, só a `MainActivity` consumia [TrackingListener] (HUD de debug), então um
- * único campo mutável bastava. A partir desta tarefa, o [com.raphael.handmouse.tracking.CursorPipeline]
- * (dono: `HandMouseAccessibilityService`, roda com o app em BACKGROUND) também precisa
- * consumir os mesmos resultados — e a `MainActivity` já tem o hábito de fazer
- * `trackingListener = null` no `onPause` (correto pro HUD, que só existe com a Activity
- * visível), o que apagaria o listener do cursor se fosse o mesmo campo. Por isso
- * [addTrackingListener]/[removeTrackingListener] substituem o campo único por um registro
- * (`CopyOnWriteArraySet`, seguro pra iterar enquanto outra thread registra/remove) — cada
- * consumidor entra/sai independentemente. `stateListener` continua um campo único de
- * propósito: só a `MainActivity` o usa (status do wizard de conexão), sem esse conflito.
- *
- * ## Handshake com o `HandMouseAccessibilityService` (mesmo processo, singletons)
- * Os dois serviços podem (re)iniciar em qualquer ordem — o usuário pode habilitar a
- * Acessibilidade antes OU depois de já estar capturando. Em [onCreate], se o a11y service já
- * estiver conectado, este FGS se registra nele imediatamente
- * (`HandMouseAccessibilityService.instance?.attachTo(this)`); se ainda não estiver, é o a11y
- * service que se registra aqui quando conectar (`onServiceConnected`, procurando
- * `EyeCaptureService.getInstance()`). Sem acessibilidade ativa, o pipeline de captura roda
- * normalmente (frames processados sem consumidor de cursor) — a `MainActivity` mostra esse
- * estado claramente (status do a11y service + atalho pra Configurações de Acessibilidade).
- *
- * ## Wakelock (Tarefa 5 — corrige comentário incorreto da Tarefa 2)
- * A Tarefa 2 adquiria o `PARTIAL_WAKE_LOCK` com um teto de 30min e um comentário dizendo
- * "renovado enquanto o serviço estiver vivo" — SEM nenhum código de renovação por trás (mentira
- * inofensiva, mas mentira). Decisão desta tarefa (documentada aqui conforme pedido pelo brief):
- * adquirir SEM timeout (`acquire()`, sem argumento) e garantir a liberação estruturada em
- * [onDestroy] (via [releaseWakeLock]) — mais simples que implementar renovação real (que exigiria
- * um handler dedicado só pra isso, checando `isHeld`/expiração antes de cada re-acquire) e
- * aceitável aqui: se o processo morrer sem chamar [onDestroy] (kill duro do SO), o wakelock do
- * kernel morre junto — é ligado ao processo/uid que o detém, não "vaza" ligado pra sempre.
- *
- * ## Reconexão USB (Tarefa 5 — PLANO.md Fase 5)
- * [usbDetachReceiver] (`ACTION_USB_DEVICE_DETACHED`, dinâmico, registrado/removido no mesmo
- * padrão de [cameraPermissionReceiver]) para o PIPELINE (não o serviço — o FGS continua rodando,
- * notificação persistente, pronto pra retomar) e publica uma notificação full-screen-intent
- * pedindo pro usuário tocar pra reconectar. NÃO implementa retry automático de grant USB
- * (impossível sem a Activity em foreground) — o fluxo é notificação → 1 toque → `MainActivity`
- * (que já trata `ACTION_USB_DEVICE_ATTACHED` e chama `retryScan`) retoma o wizard.
- *
- * **Fix de revisão**: a notificação de desconexão usa [NOTIF_CHANNEL_ID_USB_DETACHED]
- * (`IMPORTANCE_HIGH`), um canal SEPARADO do de captura ([NOTIF_CHANNEL_ID], `IMPORTANCE_LOW`) —
- * a versão original postava no canal de captura, e no Android O+ é a **importância do canal**
- * (não `NotificationCompat.Builder.setPriority`) que governa se heads-up/full-screen-intent é
- * honrado; postar num canal `LOW` fazia o `setFullScreenIntent` nunca elevar de verdade, mesmo
- * com `setPriority(PRIORITY_HIGH)` no builder — silenciosamente virava uma notificação comum.
- *
- * ## Simetria `startPipeline`/`stopPipeline` (fix de revisão CRÍTICO, achado C1)
- * [stopPipeline] nasceu (Tarefa 2-4) como teardown de FIM DE VIDA do serviço, chamado só de
- * [onDestroy] — a Tarefa 5 passou a reusá-lo também pro detach USB ([usbDetachReceiver]), mas
- * nada devolvia o pipeline a um estado RECRIÁVEL: o `HandlerThread` do [handTracker] morria e
- * nunca mais era recriado (só [onCreate] chamava `handTracker.start`); o [frameConverter] tinha
- * seus buffers nativos (libyuv) liberados sem nunca
- * ser realocado; [glassesConnection].stop() cancelava o registro do receiver de permissão USB
- * dela sem que nada chamasse `start()` de novo; e o loop de retry de [findAndStartCamera] nunca
- * era cancelado. Resultado: qualquer desconexão USB destruía o pipeline PERMANENTEMENTE, mesmo
- * o usuário reconectando e tocando a notificação.
- *
- * Fix: [startPipeline] e [stopPipeline] agora são simétricos e idempotentes (guardados por
- * [pipelineActive]) — todo recurso de ESCOPO DE SESSÃO (recriável a cada conexão: `glassesConnection`
- * ligar/desligar, `frameConverter`, sessão do `handTracker`, o loop de retry de
- * scan) é criado em [startPipeline] e desfeito em [stopPipeline], SEMPRE em condições de ser
- * recriado pela PRÓXIMA chamada a [startPipeline]. [onCreate]/[onDestroy] cuidam só do que é de
- * ESCOPO DE SERVIÇO (sobrevive a qualquer nº de ciclos start/stop do pipeline): canais de
- * notificação, wakelock, `thermalMonitor`, `prefs`/[Prefs.captureActive], o registro de
- * [trackingListeners]/[stateListener] e os dois `BroadcastReceiver`s de nível de serviço
- * ([cameraPermissionReceiver], [usbDetachReceiver]).
- *
- * Fluxo de recuperação ponta a ponta: cabo cai → [usbDetachReceiver] chama [stopPipeline] (para
- * limpo) + notifica → usuário reconecta o cabo (dispara `ACTION_USB_DEVICE_ATTACHED`, tratado
- * pelo manifest da `MainActivity` — ver `usb_device_filter.xml`) → `MainActivity.onResume` chama
- * [retryScan] → como [pipelineActive] é `false`, [retryScan] chama [startPipeline] (não só
- * `glassesConnection.scanForGlasses()`) → captura retoma do zero.
- *
- * ## Fence contra corrida na liberação de buffers (fix de revisão Important, achado I1)
- * [stopPipeline] roda na main thread, mas a conversão YUV→RGBA
- * (`frameConverter.convert(image)`) agora roda na **thread do decoder**, dentro de
- * [decoderFrameListener] (`HevcDecoder.FrameListener.onFrame`) — não mais na `HandlerThread` do
- * [handTracker]. Sem sincronização, `frameConverter.release()` na main thread podia correr
- * CONCORRENTEMENTE com um `convert()` em andamento na thread do decoder, liberando buffers
- * nativos (libyuv) enquanto ainda em uso (use-after-free nativo).
- *
- * O que garante a segurança de `frameConverter.release()` agora é o **join** dentro de
- * `hevcDecoder.stop()` (ver Javadoc de [HevcDecoder.stop]): ele desarma o decoder e faz `join`
- * (com timeout) da thread do decoder, então quando `stop()` retorna nenhum `onFrame` — e portanto
- * nenhum `convert()` — está mais em voo. Por isso `hevcDecoder?.stop()` DEVE vir ANTES de
- * `frameConverter?.release()` em [stopPipeline].
- *
- * [awaitWorkerDrain] permanece, mas com propósito reduzido: dreno defensivo da
- * [HandTracker.workerHandler] (callbacks de resultado do `detectAsync`) antes de
- * `handTracker.stop()` encerrar aquela `HandlerThread` — não protege mais o `frameConverter`
- * (isso é o join do decoder acima). Posta uma barreira (`Runnable` vazio) no `Handler` do worker
- * e bloqueia (com timeout) até ela rodar; como um `Handler` processa mensagens em ordem (FIFO),
- * qualquer callback já enfileirado termina ANTES da barreira retornar.
- *
- * ## Térmica (Tarefa 5 — PLANO.md Fase 5)
- * [thermalMonitor] observa `PowerManager` durante a captura e ajusta `HandTracker.setMaxFps` via
- * `com.raphael.handmouse.util.ThermalFpsPolicy.targetFps` — reduz a carga de inferência sob
- * throttling térmico numa sessão longa, sem tocar no resto do pipeline (o cursor continua
- * fluido via `OneEuroFilter` mesmo com menos amostras/s).
- *
- * ## Pipeline MJPEG — 7ª rodada (2026-07-23)
- * O [UvcCameraHelper] passou a preferir o formato MJPEG da câmera (intra-only, ~4000 frames sem
- * stall em hardware, contra o HEVC nativo que engasga a cada 20-90s) e expõe qual formato negociou
- * em `activeFormatSubtype` (0x06 MJPEG / 0x10 HEVC). Em [uvcListener.onStreamStarted] o serviço
- * BIFURCA por esse subtipo: MJPEG cria um [MjpegDecoder] (entrega `Bitmap` ARGB já decodificado,
- * copiado pro anel [RgbaBufferRing] → [ByteBufferImageBuilder] → `detectAsync`, ver [mpImageFrom]),
- * HEVC segue o caminho ByteBuffer inalterado (entrega `Image` YUV, [FrameConverter] →
- * [ByteBufferImageBuilder]). Os dois caminhos terminam no MESMO tipo de container do MediaPipe,
- * alimentado por um anel de buffers reutilizados. Só um dos dois decoders existe por
- * stream; ambos compartilham o MESMO escopo de sessão e o MESMO ponto do fence em [stopPipeline]/
- * soft-restart. O throttle térmico do MJPEG é aplicado ANTES de decodificar, via
- * [MjpegDecoder.FrameGate] = `handTracker.shouldAcceptFrame` (barato: não decodifica o que vai
- * jogar fora).
- *
- * **Por que a falha FATAL de decode MJPEG rebaixa o formato em vez de morrer em `ERROR`:** o
- * [UvcCameraHelper] só enxerga BYTES fluindo pelo endpoint — ele não sabe decodificar, então uma
- * falha de DECODE (JPEG persistentemente indecodificável) é invisível pra ele; sua máquina de
- * fallback por candidato só avança em SILÊNCIO do endpoint, nunca por decode ruim. Quem percebe o
- * decode quebrado é o serviço (via [MjpegDecoder.ErrorListener]). Em vez de deixar a UI presa em
- * `ERROR` com o formato preferido morto, o serviço chama [UvcCameraHelper.demoteActiveFormat]
- * (avança o cursor de candidato: MJPEG → HEVC 1080p → HEVC nativo) e reinicia a sessão pelo MESMO
- * caminho do full restart interno do [uvcListener.onStreamStalled] — o próximo stream negocia o
- * HEVC funcional e o usuário recupera o tracking em segundos, sem tocar em nada.
+ * XREAL One Pro Eye 카메라 3분 블랙박스 서비스.
+ * - 기존 손가락 트래킹(MediaPipe) 및 실시간 디코딩 부하를 완전히 제거하고
+ * - H.265/MJPEG 원본 패킷만 RAM 3분 링 버퍼에 쌓다가 버튼 입력 시 갤러리(Movies/XrealReplay)에 MP4 저장.
  */
 class EyeCaptureService : Service() {
 
     companion object {
         private const val TAG = "EyeCaptureService"
         private const val NOTIF_CHANNEL_ID = "eye_capture"
-        // Canal SEPARADO, IMPORTANCE_HIGH — fix de revisão da Tarefa 5 (achado Important):
-        // heads-up/full-screen só é honrado pelo sistema conforme a IMPORTÂNCIA DO CANAL (API
-        // 26+), não pela NotificationCompat.Builder.setPriority (que só importa em API<26, sem
-        // efeito nenhum quando há canal). notifyDisconnected() postava em NOTIF_CHANNEL_ID, que é
-        // IMPORTANCE_LOW (canal da notificação persistente de captura) — o setFullScreenIntent
-        // nunca elevava de verdade, silenciosamente. Ver Javadoc da classe ("Reconexão USB").
         private const val NOTIF_CHANNEL_ID_USB_DETACHED = "usb_detached"
         private const val NOTIF_ID = 1
+        private const val NOTIF_ID_SAVED = 2
         private const val NOTIF_ID_USB_DETACHED = 3
         private const val ACTION_CAMERA_USB_PERMISSION = "com.raphael.handmouse.CAMERA_USB_PERMISSION"
         private const val CAMERA_SCAN_RETRY_DELAY_MS = 2000L
-        private const val FORCE_CAPTURE_DEBOUNCE_MS = 10_000L
-
-        /** Carência entre o DETACH dos óculos e a notificação de "desconectado" (2026-07-23):
-         * a ativação da câmera Eye (SetUsbConfigAll com uvc0=1) RE-ENUMERA o dispositivo —
-         * um detach+attach que faz parte do handshake NORMAL. Notificar/alarmar nesse ciclo era
-         * parte da instabilidade de conexão relatada em hardware; agora o detach só vira
-         * notificação se os óculos continuarem fora do barramento passada a carência. */
         private const val DETACH_NOTIFY_GRACE_MS = 5000L
-
-        // Auto-recuperação de stall do stream (ver uvcListener.onStreamStalled).
-        // 4 → 6 (7ª rodada 2026-07-23): a janela ruim PÓS-CONEXÃO da câmera cospe 4-5 streams
-        // natimortos seguidos antes de engatar — com teto 4, duas sessões do dia esgotaram o
-        // orçamento na inicialização e pagaram o desvio de ERROR + backoff de 15s (+ poll) à toa;
-        // 6 tentativas cobrem a janela medida e o engate sai ~15s mais cedo.
         private const val MAX_STREAM_RESTART_ATTEMPTS = 6
         private const val STREAM_RESTART_DELAY_MS = 1500L
-
-        /** Streams mortos JOVENS consecutivos (morreram antes de [STREAM_STABLE_FRAME_COUNT]
-         * frames) até escalar pra reconfiguração USB forçada da câmera (4ª rodada 2026-07-23;
-         * critério ampliado na 6ª): quando a câmera trava profundo, o firmware ainda reporta
-         * uvc0=1 e o atalho de reconexão pula o único reset que funciona. O critério original
-         * (só natimortos de 0 frames) deixava escapar o padrão real das janelas ruins medidas
-         * em hardware — streams morrendo com 36-161 frames em cascata, cada um ZERANDO o
-         * contador — e a escalada nunca disparava; o app ciclava restarts normais até a sorte.
-         * Morte jovem agora conta; só um stream que chegou a ESTABILIZAR zera. Depois deste nº
-         * seguidos, o próximo ciclo passa `forceReconfigure=true` pro
-         * [GlassesConnection.enableEyeCamera] (re-enumeração completa; o dance detach→attach
-         * resultante é absorvido pelos receivers). */
         private const val DEAD_STREAMS_FORCE_RECONFIGURE = 3
-
-        /** Poll de PRESENÇA dos óculos (6ª rodada 2026-07-23, "tracking morreu e não voltou"):
-         * um reset forte do link USB faz os óculos SUMIREM do barramento ("Nenhum óculos XREAL
-         * encontrado", 12:35 em hardware) — e se o broadcast de ATTACH da volta se perder (ou
-         * chegar sem permissão, com a tela apagada), nada mais religava a captura: o serviço
-         * ficava vivo e IDLE pra sempre. Este poll é a rede de segurança ativa: com captura
-         * desejada ([Prefs.captureActive]) e pipeline parado, checa o barramento a cada tick —
-         * óculos presentes COM permissão religam sozinhos; presentes SEM permissão disparam a
-         * notificação de reconexão (1 toque) UMA vez por episódio. Barato: uma consulta ao
-         * UsbManager a cada 10s, nada quando o pipeline está rodando. */
         private const val GLASSES_POLL_INTERVAL_MS = 10_000L
-
-        /** Backoff do ciclo completo de recuperação depois de esgotar
-         * [MAX_STREAM_RESTART_ATTEMPTS] (4ª rodada 2026-07-23): longo o bastante pra não virar
-         * loop agressivo contra uma câmera engasgada, curto o bastante pra experiência se
-         * recuperar sozinha sem o usuário mexer em nada. */
         private const val STREAM_ERROR_RETRY_DELAY_MS = 15_000L
-
-        /** Pausa entre o teardown do stream estagnado e a re-negociação no SOFT restart
-         * (2026-07-23, 3ª rodada): reconectar imediatamente (~30ms) flapava — o stream novo
-         * nascia morto ou morria com 19-69 frames (a câmera ainda "engasgada" do stall) e a
-         * recuperação total levava 4-7s em várias tentativas. 400ms de settle deixam o encoder
-         * da câmera respirar; com o alt=0 no stopStream, o stream seguinte tende a engatar de
-         * primeira. */
         private const val SOFT_RESTART_SETTLE_MS = 400L
-
-        /** Frames contínuos que provam que o stream ESTABILIZOU (não foi só o primeiro GOP antes de
-         * travar) — só então o orçamento de restart é renovado. ~90 frames ≈ 3s a 30fps. Sem isto,
-         * um stream que sempre entrega o 1º GOP e trava resetaria o contador a cada tentativa e
-         * reiniciaria pra sempre. */
         private const val STREAM_STABLE_FRAME_COUNT = 90
 
         @Volatile
@@ -287,31 +73,12 @@ class EyeCaptureService : Service() {
 
         fun getInstance(): EyeCaptureService? = instance
 
-        /** Listener de estado da UI — NO COMPANION, não na instância (fix 2026-07-24, "status
-         * preso em 'Permissões OK'" caso 2): a MainActivity registrava via
-         * `getInstance()?.stateListener = this`, que é NO-OP SILENCIOSO enquanto o serviço não
-         * materializou (`startForegroundService` é assíncrono — o onCreate do serviço roda
-         * depois do frame atual da main thread). Uma Activity que inicia o serviço e permanece
-         * resumida nunca ganhava outro onResume pra tentar de novo → nenhuma transição chegava
-         * e o status congelava no texto do wizard. Estático = registrar independe da vida do
-         * serviço; a MainActivity seta no onResume/startCaptureService e limpa no onPause. */
         @Volatile
         var stateListener: StateListener? = null
 
-        /** Chamado pela `MainActivity` (botão "iniciar captura") e pelo watchdog do
-         * `HandMouseAccessibilityService` (Tarefa 5) ao tentar reiniciar depois de uma morte
-         * inesperada do processo. [Prefs.captureActive] = true ANTES de pedir o
-         * `startForegroundService` — é essa flag que o watchdog consulta pra saber "a captura
-         * deveria estar rodando" (ver Javadoc de [Prefs.captureActive]). */
         fun start(context: Context) {
-            // Guard (2026-07-23): sem óculos no USB — OU sem a permissão USB deles concedida —
-            // o startForeground(connectedDevice) seria negado (SecurityException — ver
-            // onStartCommand: a isenção "USB Device" do FGS type exige um dispositivo com
-            // permissão JÁ concedida ao app, não só presente). Não inicia nada: quem chama
-            // (MainActivity, que agora pede a permissão ANTES de iniciar; watchdog; ATTACH)
-            // tenta de novo quando a pré-condição existir.
             if (!isGlassesReady(context)) {
-                Log.w(TAG, "start(): sem óculos XREAL com permissão USB — aguardando (FGS connectedDevice seria negado)")
+                Log.w(TAG, "start(): XREAL USB 권한 대기 중")
                 return
             }
             Prefs(context).captureActive = true
@@ -319,18 +86,11 @@ class EyeCaptureService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        /** Há um dispositivo XREAL no barramento USB agora? (Presença apenas — pra saber se um
-         * ATTACH futuro é o que falta.) */
         fun isGlassesAttached(context: Context): Boolean {
             val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
             return usb.deviceList.values.any { it.vendorId == GlassesConnection.XREAL_VID }
         }
 
-        /** Há um dispositivo XREAL no USB **com permissão concedida ao app**? Guard do FGS
-         * `connectedDevice` (2026-07-23): a isenção "USB Device" do tipo de FGS só vale com a
-         * permissão do dispositivo em mãos — presença sozinha estourava SecurityException no
-         * startForeground (crash observado em hardware às 00:46 de 23/07). Usado por [start] e
-         * pelo watchdog do `HandMouseAccessibilityService`. */
         fun isGlassesReady(context: Context): Boolean {
             val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
             return usb.deviceList.values.any {
@@ -338,17 +98,6 @@ class EyeCaptureService : Service() {
             }
         }
 
-        /** **Fix de revisão (achado Important I6)**: antes deste fix, [Prefs.captureActive]
-         * nunca era limpa em lugar NENHUM do app — nem aqui (este método sequer chamava
-         * `Prefs(context).captureActive = false`), nem em [onDestroy] (de propósito — ver
-         * Javadoc de [Prefs.captureActive]). Como este app hoje não tem nenhum botão "parar
-         * captura" na UI, [stop] fica sem chamador em produção por enquanto, mas precisa estar
-         * CORRETO pra qualquer uso futuro (programático ou de uma UI nova): espelha [start] —
-         * limpa a flag ANTES de pedir `stopService`, pra que o watchdog do
-         * `HandMouseAccessibilityService`, se rodar bem nesse meio-tempo, já veja
-         * `captureActive=false` e não tente "recuperar" uma parada intencional (armadilha de
-         * ressurreição — o watchdog reiniciaria a captura que o usuário/código pediu pra
-         * parar). */
         fun stop(context: Context) {
             Prefs(context).captureActive = false
             context.stopService(Intent(context, EyeCaptureService::class.java))
@@ -364,7 +113,6 @@ class EyeCaptureService : Service() {
         fun onLog(message: String)
     }
 
-    /** Frames convertidos + resultados de tracking — sempre entregues na main thread. */
     interface TrackingListener {
         fun onFrameConverted(bitmap: Bitmap, conversionMs: Double)
         fun onHandResult(result: HandTracker.Result)
@@ -375,19 +123,10 @@ class EyeCaptureService : Service() {
     var state: PipelineState = PipelineState.IDLE
         private set
 
-    /** Gate do preview de debug (2026-07-23, 3ª rodada): [decoderFrameListener] criava um
-     * `Bitmap` NOVO de ~1,7MB por frame mesmo com o preview recolhido e o app em background —
-     * a 60fps isso é ~106MB/s de lixo pro GC, pressão que compete com o pipeline inteiro.
-     * Só a `MainActivity` consome os bitmaps ([TrackingListener.onFrameConverted] é ignorado
-     * pelo `CursorPipeline`), então ela liga/desliga este gate junto com a visibilidade do
-     * preview; com ele desligado o frame convertido segue direto pro MediaPipe sem NENHUMA
-     * alocação de UI. Escrito na main thread, lido na thread do decoder. */
     @Volatile
     var previewFramesEnabled = false
 
-    // Ver Javadoc da classe ("Múltiplos TrackingListener") sobre por que isto não é um único
-    // campo mutável como stateListener.
-    private val trackingListeners = java.util.concurrent.CopyOnWriteArraySet<TrackingListener>()
+    private val trackingListeners = CopyOnWriteArraySet<TrackingListener>()
 
     fun addTrackingListener(listener: TrackingListener) {
         trackingListeners.add(listener)
@@ -398,110 +137,55 @@ class EyeCaptureService : Service() {
     }
 
     private val handler = Handler(Looper.getMainLooper())
-
-    // ## Thread de controle do pipeline (fix de ANR em hardware — 2026-07-23)
-    // stopPipeline() faz JOINs (thread do stream USB até 2s, thread do decoder até 1s +
-    // MediaCodec.stop/release — que trava por segundos num codec Samsung emperrado — + dreno do
-    // worker 500ms). Isso rodava na MAIN THREAD, disparado por detach de USB, stall do stream e
-    // teardown — e este processo também hospeda o HandMouseAccessibilityService, então cada
-    // bloqueio da main virava lag de input/congelamento perceptível no DeX inteiro (ANR real
-    // registrado às 01:15 de 23/07: "Input dispatching timed out... Waited 10000ms"). TODA a
-    // orquestração de ciclo de vida do pipeline (start/stop/scan/retries/stall-restart) roda
-    // agora nesta HandlerThread dedicada, serializada; a main thread nunca mais faz join. Os
-    // Runnables de retry (findCameraRunnable/streamRestartRunnable/detachNotifyRunnable) são
-    // agendados NELA. Estado de sessão (pipelineActive, pendingCameraDevice, contadores) é
-    // confinado a esta thread.
     private lateinit var controlThread: android.os.HandlerThread
     private lateinit var controlHandler: Handler
-
     private var wakeLock: PowerManager.WakeLock? = null
 
-    // Ver Javadoc da classe ("Simetria startPipeline/stopPipeline", achado C1) — de escopo de
-    // SERVIÇO, sobrevive a qualquer nº de ciclos start/stop do pipeline.
     private lateinit var glassesConnection: GlassesConnection
     private lateinit var uvcCameraHelper: UvcCameraHelper
-    private lateinit var thermalMonitor: ThermalMonitor
-    private val handTracker = HandTracker()
 
-    // Recursos de escopo de SESSÃO (ver mesmo Javadoc) — criados em startPipeline(), fechados/
-    // nulados em stopPipeline(), sempre em condição de ser recriados pela PRÓXIMA sessão.
-    // frameConverter precisa ser um `var` (instância NOVA a cada sessão): FrameConverter.release()
-    // fecha buffers nativos (libyuv) que não podem ser "reabertos" na mesma instância.
-    private var hevcDecoder: HevcDecoder? = null
-    // Decoder MJPEG — irmão do hevcDecoder, MESMO escopo/ciclo de sessão (ver Javadoc da classe,
-    // "Pipeline MJPEG — 7ª rodada"): só um dos dois existe por stream, escolhido em
-    // onStreamStarted pelo formato ATIVO do UvcCameraHelper. Parado/nulado no mesmo ponto do fence
-    // em stopPipeline e no soft-restart do onStreamStalled.
-    private var mjpegDecoder: MjpegDecoder? = null
-    private var frameConverter: FrameConverter? = null
+    // 3분 블랙박스 핵심 컴포넌트
+    private val replayBuffer = H265CircularBuffer()
+    private val hevcNal = HevcNal()
+    private var buttonListener: XrealButtonListener? = null
+    private val saveExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "ReplayMp4Saver") }
+    private val isSaving = AtomicBoolean(false)
 
-    // Anel RGBA do caminho MJPEG — o análogo do anel de saída do frameConverter (que serve o
-    // caminho HEVC). Ver [mjpegFrameListener]. Memória gerenciada: release() aqui é só soltar
-    // pro GC, mas segue o MESMO ponto do fence que o frameConverter, por disciplina.
-    private var mjpegRgbaRing: RgbaBufferRing? = null
-
-    // Log de uma vez só do fallback de padding de linha (ver [mpImageFrom]) — a 60fps, logar
-    // por frame viraria spam. Tocado só na thread do decoder MJPEG.
-    private var loggedMjpegStrideFallback = false
     private var pendingCameraDevice: android.hardware.usb.UsbDevice? = null
-
-    // Guarda de idempotência: startPipeline()/stopPipeline() nunca duplicam/duplo-liberam
-    // recursos de sessão, mesmo se onStartCommand for chamado de novo com o pipeline já ativo
-    // (START_STICKY permite isso) ou stopPipeline for chamado 2x seguidas (onDestroy depois de
-    // um usbDetachReceiver, por ex.).
     private var pipelineActive = false
-
-    // Auto-recuperação de stall do stream (ver uvcListener.onStreamStalled) — reinicia a
-    // ativação da câmera sozinho quando ela choca sem entregar frames, em vez de deixar o preview
-    // congelado. Renovado quando o stream prova estabilidade (STREAM_STABLE_FRAME_COUNT).
-    // framesSinceStreamStart é @Volatile: escrito na thread do stream USB (onFrameReceived),
-    // lido na thread de controle (onStreamStalled decide soft vs full restart por ele).
     private var streamRestartAttempts = 0
+
     @Volatile
     private var framesSinceStreamStart = 0
 
-    /** Ver [DEAD_STREAMS_FORCE_RECONFIGURE]. @Volatile: incrementado na thread de controle
-     * (onStreamStalled), lido em glassesListener.onConnected (controle OU main, via receiver de
-     * permissão USB). */
     @Volatile
     private var consecutiveDeadStreams = 0
 
-    // freshBudget=false: restart INTERNO de auto-recuperação — NÃO zera o orçamento de
-    // tentativas (fix 4ª rodada: o reset incondicional em startPipeline fazia o próprio loop de
-    // recuperação renovar o orçamento a cada ciclo — restart infinito a cada ~1,5s com a câmera
-    // morta, sem nunca chegar no backoff de 15s).
     private val streamRestartRunnable = Runnable { startPipeline(freshBudget = false) }
-
-    // Ver GLASSES_POLL_INTERVAL_MS. reconnectNudgeSent: a notificação "toque pra reconectar" do
-    // caso sem-permissão sai UMA vez por episódio de desconexão (rearmada quando os óculos
-    // somem do barramento ou o pipeline volta a rodar).
     private var reconnectNudgeSent = false
+
     private val glassesPresencePoll = object : Runnable {
         override fun run() {
             if (!pipelineActive && Prefs(this@EyeCaptureService).captureActive) {
                 when {
                     isGlassesReady(this@EyeCaptureService) -> {
-                        log("Óculos presentes com permissão — religando pipeline (poll de recuperação)")
+                        log("안경 재연결 감지 — 블랙박스 버퍼링 자동 재개")
                         reconnectNudgeSent = false
                         startPipeline()
                     }
                     isGlassesAttached(this@EyeCaptureService) -> {
                         if (!reconnectNudgeSent) {
                             reconnectNudgeSent = true
-                            Log.w(TAG, "Óculos no barramento sem permissão USB — notificando reconexão (1 toque)")
                             notifyDisconnected()
                         }
                     }
-                    else -> reconnectNudgeSent = false // sumiram de novo — rearma o aviso
+                    else -> reconnectNudgeSent = false
                 }
             }
             controlHandler.postDelayed(this, GLASSES_POLL_INTERVAL_MS)
         }
     }
 
-    // Ver Javadoc da classe ("Reconexão USB") e CameraScanRetryPolicy (achado I7) — Runnable
-    // NOMEADO (não uma lambda inline) pra poder ser cancelado via handler.removeCallbacks em
-    // stopPipeline; contador de tentativas resetado a cada startPipeline().
     private val findCameraRunnable = Runnable { findAndStartCamera() }
     private var cameraScanAttempts = 0
 
@@ -515,13 +199,12 @@ class EyeCaptureService : Service() {
                 if (granted && device != null) {
                     uvcCameraHelper.startStream(device)
                 } else {
-                    setState(PipelineState.ERROR, "Permissão USB da câmera negada")
+                    setState(PipelineState.ERROR, "카메라 USB 권한이 거부되었습니다")
                 }
             }
         }
     }
 
-    /** Extrai o [android.hardware.usb.UsbDevice] de um broadcast ATTACH/DETACH do UsbManager. */
     private fun usbDeviceFrom(intent: Intent): android.hardware.usb.UsbDevice? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, android.hardware.usb.UsbDevice::class.java)
@@ -530,26 +213,18 @@ class EyeCaptureService : Service() {
             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
         }
 
-    // Notificação de desconexão ADIADA (ver DETACH_NOTIFY_GRACE_MS): só alarma se os óculos
-    // continuarem fora do USB passada a carência — o detach da re-enumeração do handshake não
-    // pode virar alarme. Agendado/cancelado SEMPRE na controlHandler.
     private val detachNotifyRunnable = Runnable {
         if (!isGlassesAttached(this)) {
-            setState(PipelineState.IDLE, "Óculos desconectados")
+            setState(PipelineState.IDLE, "XREAL 안경 연결 해제됨")
             notifyDisconnected()
         }
     }
 
-    // Ver Javadoc da classe ("Reconexão USB", Tarefa 5) + fixes de estabilidade 2026-07-23:
-    // (1) filtra pelo VID da XREAL — antes QUALQUER detach USB (teclado, hub...) derrubava o
-    // pipeline inteiro; (2) a notificação respeita a carência de re-enumeração (ver
-    // detachNotifyRunnable); (3) o corpo roda na thread de controle, não na main.
     private val usbDetachReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             if (intent.action != UsbManager.ACTION_USB_DEVICE_DETACHED) return
             if (usbDeviceFrom(intent)?.vendorId != GlassesConnection.XREAL_VID) return
             controlHandler.post {
-                Log.w(TAG, "USB_DEVICE_DETACHED (XREAL) — parando pipeline; carência de ${DETACH_NOTIFY_GRACE_MS}ms antes de notificar")
                 stopPipeline()
                 controlHandler.removeCallbacks(detachNotifyRunnable)
                 controlHandler.postDelayed(detachNotifyRunnable, DETACH_NOTIFY_GRACE_MS)
@@ -557,98 +232,14 @@ class EyeCaptureService : Service() {
         }
     }
 
-    // Reconexão AUTOMÁTICA no ATTACH (2026-07-23): antes, retomar após um detach dependia da
-    // MainActivity estar em foreground pra chamar retryScan() — com o app em background o usuário
-    // tinha que plugar/desplugar várias vezes e reabrir o app. O próprio serviço (que continua
-    // vivo como FGS após um detach) agora observa o ATTACH dos óculos e religa o pipeline sozinho
-    // — sem novo startForeground (o FGS nunca parou), então não há guard de permissão aqui.
     private val usbAttachReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             if (intent.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
             if (usbDeviceFrom(intent)?.vendorId != GlassesConnection.XREAL_VID) return
             controlHandler.post {
-                Log.d(TAG, "USB_DEVICE_ATTACHED (XREAL) — cancelando alarme de desconexão e retomando pipeline")
                 controlHandler.removeCallbacks(detachNotifyRunnable)
                 NotificationManagerCompat.from(this@EyeCaptureService).cancel(NOTIF_ID_USB_DETACHED)
                 if (!pipelineActive) startPipeline() else glassesConnection.scanForGlasses()
-            }
-        }
-    }
-
-    // ─── Debug receivers (spike-only): executam ações manuais de teste ───
-
-    // ─── SPIKE (debug-only): valida o decoder do IOCTLTAP com um GET_DESCRIPTOR conhecido ───
-    private val validateTapReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            val usb = getSystemService(Context.USB_SERVICE) as UsbManager
-            val dev = usb.deviceList.values.firstOrNull {
-                it.vendorId == GlassesConnection.XREAL_VID
-            } ?: run { Log.w(TAG, "VALIDATE_TAP: óculos não encontrados"); return }
-            if (!usb.hasPermission(dev)) { Log.w(TAG, "VALIDATE_TAP: sem permissão USB"); return }
-            val conn = usb.openDevice(dev) ?: run { Log.w(TAG, "VALIDATE_TAP: openDevice falhou"); return }
-            try {
-                val buf = ByteArray(18)
-                // GET_DESCRIPTOR device: bmRequestType=0x80 bRequest=6 wValue=0x0100 wIndex=0 wLength=18
-                val n = conn.controlTransfer(0x80, 0x06, 0x0100, 0, buf, buf.size, 1000)
-                Log.i(TAG, "VALIDATE_TAP: controlTransfer ret=$n (esperado 18)")
-            } finally { conn.close() }
-        }
-    }
-
-    // ─── SPIKE (debug-only): força a sequência completa de ativação (WaitPilotReady→Set/GetUsbConfig) ───
-    private var lastForceCaptureAcceptedMs = 0L
-    private val forceCaptureReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            val now = SystemClock.elapsedRealtime()
-            val timeSinceLastMs = now - lastForceCaptureAcceptedMs
-            if (timeSinceLastMs < FORCE_CAPTURE_DEBOUNCE_MS) {
-                val waitMs = FORCE_CAPTURE_DEBOUNCE_MS - timeSinceLastMs
-                Log.w(TAG, "FORCE_CAPTURE ignorado: sequência anterior ainda em andamento (aguarde ${waitMs}ms)")
-                return
-            }
-            lastForceCaptureAcceptedMs = now
-            Log.i(TAG, "FORCE_CAPTURE: reexecutando enableEyeCamera(forceReconfigure=true)")
-            // Serializa com as chamadas do próprio pipeline (ver controlThread, "fix de ANR") —
-            // sem isto, a re-enumeração disparada por este enableEyeCamera direto podia correr
-            // CONCORRENTEMENTE com o enableEyeCamera de glassesListener.onConnected (disparado
-            // pelo ATTACH que este próprio FORCE_CAPTURE causa), duas threads GlassesEnableCamera
-            // driblando o mesmo fd/lib nativa ao mesmo tempo.
-            controlHandler.post { glassesConnection.enableEyeCamera(forceReconfigure = true) }
-        }
-    }
-
-    // ─── SPIKE (debug-only): roda a sequência de ativação da câmera em Kotlin puro (sem a .so
-    // proprietária) — compartilha o debounce de 10s com forceCaptureReceiver (mesmo
-    // lastForceCaptureAcceptedMs), já que as duas rodam a MESMA re-enumeração física do
-    // dispositivo e não fazem sentido em paralelo. ───
-    private val forceCaptureKotlinReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            val now = SystemClock.elapsedRealtime()
-            val since = now - lastForceCaptureAcceptedMs
-            if (since < FORCE_CAPTURE_DEBOUNCE_MS) {
-                Log.w(TAG, "FORCE_CAPTURE_KOTLIN ignorado: aguarde ${FORCE_CAPTURE_DEBOUNCE_MS - since}ms")
-                return
-            }
-            lastForceCaptureAcceptedMs = now
-            Log.i(TAG, "FORCE_CAPTURE_KOTLIN: rodando a sequencia em Kotlin puro")
-            controlHandler.post {
-                val usb = getSystemService(Context.USB_SERVICE) as UsbManager
-                val dev = usb.deviceList.values.firstOrNull {
-                    it.vendorId == GlassesConnection.XREAL_VID
-                } ?: run { Log.w(TAG, "KOTLIN: óculos não encontrados"); return@post }
-                if (!usb.hasPermission(dev)) { Log.w(TAG, "KOTLIN: sem permissão USB"); return@post }
-                val found = GlassesTransport.find(dev)
-                    ?: run { Log.w(TAG, "KOTLIN: interface de controle (ep 0x01/0x81) não encontrada"); return@post }
-                val conn = usb.openDevice(dev) ?: run { Log.w(TAG, "KOTLIN: openDevice falhou"); return@post }
-                val transport = GlassesTransport(conn, found.first, found.second, found.third)
-                try {
-                    if (!transport.claim()) { Log.w(TAG, "KOTLIN: claimInterface falhou"); return@post }
-                    val ok = KotlinGlassesProtocol(transport).enableEyeCamera { Log.i(TAG, "KOTLIN: $it") }
-                    Log.i(TAG, "KOTLIN: sequencia concluida ok=$ok")
-                } finally {
-                    transport.release()
-                    conn.close()
-                }
             }
         }
     }
@@ -658,39 +249,14 @@ class EyeCaptureService : Service() {
         instance = this
         createNotificationChannel()
 
-        // Thread de controle do pipeline — ver comentário do campo (fix de ANR 2026-07-23).
         controlThread = android.os.HandlerThread("PipelineControl").apply { start() }
         controlHandler = Handler(controlThread.looper)
 
-        // Escopo de SERVIÇO — ver Javadoc da classe ("Simetria startPipeline/stopPipeline").
         glassesConnection = GlassesConnection(this)
         glassesConnection.listener = glassesListener
 
-        if (BuildConfig.DEBUG) {
-            ContextCompat.registerReceiver(
-                this, validateTapReceiver,
-                IntentFilter("com.raphael.handmouse.VALIDATE_TAP"),
-                ContextCompat.RECEIVER_EXPORTED
-            )
-            ContextCompat.registerReceiver(
-                this, forceCaptureReceiver,
-                IntentFilter("com.raphael.handmouse.FORCE_CAPTURE"),
-                ContextCompat.RECEIVER_EXPORTED
-            )
-            ContextCompat.registerReceiver(
-                this, forceCaptureKotlinReceiver,
-                IntentFilter("com.raphael.handmouse.FORCE_CAPTURE_KOTLIN"),
-                ContextCompat.RECEIVER_EXPORTED
-            )
-        }
-
         uvcCameraHelper = UvcCameraHelper(this)
         uvcCameraHelper.listener = uvcListener
-
-        handTracker.resultListener = handTrackerResultListener
-        handTracker.errorHandler = handTrackerErrorHandler
-
-        thermalMonitor = ThermalMonitor(this) { fps -> handTracker.setMaxFps(fps) }
 
         val filter = IntentFilter(ACTION_CAMERA_USB_PERMISSION)
         val usbDetachFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -705,237 +271,148 @@ class EyeCaptureService : Service() {
             registerReceiver(usbAttachReceiver, usbAttachFilter)
         }
 
-        // Handshake com o HandMouseAccessibilityService (Tarefa 4) — ver Javadoc da classe.
-        // Se a acessibilidade já estiver ativa (reinício deste FGS com a11y ligada), registra o
-        // CursorPipeline dela já; senão, ela mesma se registra aqui quando conectar.
-        HandMouseAccessibilityService.instance?.attachTo(this)
-
-        // Rede de segurança de reconexão — ver GLASSES_POLL_INTERVAL_MS (6ª rodada).
         controlHandler.postDelayed(glassesPresencePoll, GLASSES_POLL_INTERVAL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Guard (2026-07-23): FGS `connectedDevice` só é autorizado pelo sistema se houver um
-        // dispositivo USB associado ao app NO MOMENTO do startForeground. Iniciar a captura sem
-        // os óculos no USB (ex.: watchdog religando após reinstalação, com o cabo fora) estourava
-        // SecurityException, derrubava o processo INTEIRO e — pior — punha o a11y service no
-        // backoff de serviço crashado do Android (restart agendado pra 2h). Encerrar
-        // graciosamente aqui (stopSelf ANTES do timeout de startForegroundService é o escape
-        // documentado) deixa o app vivo esperando o próximo ATTACH. [start] e o watchdog também
-        // checam a presença dos óculos antes de chamar — este catch é a última linha de defesa
-        // (corrida attach/detach entre a checagem do chamador e o startForeground real).
-        // Type microphone (2026-07-23, controle por voz) SÓ quando RECORD_AUDIO já foi
-        // concedida — declarar o type sem a permissão lança SecurityException no start. Sem o
-        // type, o SpeechRecognizer falha com o app em background (mic bloqueado no Android 14+).
-        // Nota: reinícios do watchdog EM BACKGROUND podem ser recusados por causa do type de
-        // mic (restrição do Android 14) — o catch de ForegroundServiceStartNotAllowedException
-        // do watchdog já cobre (notificação pro usuário reabrir). VALIDAR EM HARDWARE.
-        val micType = if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
         try {
             startForeground(
                 NOTIF_ID,
-                buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or micType,
+                buildNotification("XREAL 3분 블랙박스 대기 중..."),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
             )
         } catch (e: SecurityException) {
-            Log.w(TAG, "startForeground(connectedDevice) negado (óculos ausentes?) — encerrando sem crash: ${e.message}")
+            Log.w(TAG, "startForeground 실패: ${e.message}")
             stopSelf(startId)
             return START_NOT_STICKY
         }
         acquireWakeLock()
-        thermalMonitor.start()
-        controlHandler.post { startPipeline() } // orquestração fora da main — ver controlThread
+        controlHandler.post { startPipeline() }
         return START_STICKY
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        // Teardown na thread de controle (fix de ANR — ver controlThread): posta o stopPipeline
-        // e encerra a thread com quitSafely() — mensagens já na fila (o próprio stopPipeline)
-        // rodam antes de a thread morrer; os retries com delay pendentes morrem junto (correto:
-        // o serviço acabou).
-        // glassesConnection.shutdown() vai NO MESMO post, depois do stopPipeline: garante que
-        // toda ativação já enfileirada no controlHandler rodou antes de o executor fechar
-        // (submissão pós-shutdown seria rejeitada — enableEyeCamera trata, mas nem chega a
-        // acontecer com essa ordem).
         controlHandler.post { stopPipeline(); glassesConnection.shutdown() }
         controlThread.quitSafely()
-        // thermalMonitor.stop() fica FORA de stopPipeline() de propósito: stopPipeline() também
-        // roda no meio da vida do serviço (ver usbDetachReceiver — desconexão de cabo não mata o
-        // FGS, só o pipeline), e nada re-chama thermalMonitor.start() nesse caso (só
-        // onStartCommand chama) — pará-lo ali deixaria a térmica desligada pra sempre até o
-        // FGS inteiro reiniciar. Aqui em onDestroy não tem esse problema: o serviço acabou.
-        if (::thermalMonitor.isInitialized) thermalMonitor.stop()
-        try { unregisterReceiver(cameraPermissionReceiver) } catch (_: Exception) {}
-        try { unregisterReceiver(usbDetachReceiver) } catch (_: Exception) {}
-        try { unregisterReceiver(usbAttachReceiver) } catch (_: Exception) {}
-        if (BuildConfig.DEBUG) runCatching { unregisterReceiver(validateTapReceiver) }
-        if (BuildConfig.DEBUG) runCatching { unregisterReceiver(forceCaptureReceiver) }
-        if (BuildConfig.DEBUG) runCatching { unregisterReceiver(forceCaptureKotlinReceiver) }
+        saveExecutor.shutdown()
+        runCatching { unregisterReceiver(cameraPermissionReceiver) }
+        runCatching { unregisterReceiver(usbDetachReceiver) }
+        runCatching { unregisterReceiver(usbAttachReceiver) }
         releaseWakeLock()
         instance = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /** Chamado pela `MainActivity` (usbAttachReceiver / onResume) quando um dispositivo USB é
-     * (re)conectado. **Fix de revisão (achado C1)**: antes deste fix só chamava
-     * `glassesConnection.scanForGlasses()`, o que bastava enquanto o pipeline nunca era
-     * desmontado de verdade — depois do fix de [stopPipeline] (que agora libera de fato os
-     * recursos de sessão), uma reconexão depois de um detach precisa REINICIAR a sessão inteira
-     * ([startPipeline], guardado por [pipelineActive]), não só re-escanear o USB com
-     * `glassesConnection` num estado morto (receiver dela desregistrado). Se o pipeline já
-     * estiver ativo (ex.: retry de scan no MEIO de uma conexão em andamento, câmera ainda não
-     * encontrada), mantém o comportamento antigo — só re-escaneia. */
     fun retryScan() {
         controlHandler.post {
-            if (!pipelineActive) {
-                Log.d(TAG, "retryScan: pipeline inativo — reiniciando via startPipeline()")
-                startPipeline()
-            } else {
-                glassesConnection.scanForGlasses()
+            if (!pipelineActive) startPipeline() else glassesConnection.scanForGlasses()
+        }
+    }
+
+    fun refreshForegroundServiceTypes() {
+        // 블랙박스 전용 모드에서는 마이크 권한이 불필요하므로 no-op 유지
+    }
+
+    /**
+     * 현재 RAM 링 버퍼에 쌓인 최근 최대 3분 영상을 MP4로 추출해 갤러리(Movies/XrealReplay)에 저장.
+     */
+    fun saveReplayNow(triggerSource: String = "수동 저장") {
+        if (!isSaving.compareAndSet(false, true)) {
+            log("이미 블랙박스 영상 저장 중입니다...")
+            return
+        }
+        val bufferedSec = replayBuffer.getBufferedSeconds()
+        log("[$triggerSource] 최근 ${bufferedSec}초 블랙박스 영상 저장 시작...")
+
+        saveExecutor.execute {
+            try {
+                val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val fileName = "XREAL_Replay_$timestamp.mp4"
+                val tempFile = File(cacheDir, fileName)
+
+                val muxed = replayBuffer.dumpToMp4(tempFile)
+                if (!muxed || !tempFile.exists() || tempFile.length() == 0L) {
+                    log("저장 실패: 버퍼에 아직 충분한 영상 프레임이 쌓이지 않았습니다.")
+                    tempFile.delete()
+                    return@execute
+                }
+
+                val savedUri = exportToGallery(tempFile, fileName)
+                tempFile.delete()
+
+                if (savedUri != null) {
+                    log("저장 완료! 갤러리 Movies/XrealReplay/$fileName (${bufferedSec}초)")
+                    notifySaved(fileName, bufferedSec)
+                } else {
+                    log("갤러리(MediaStore) 파일 기록 실패")
+                }
+            } catch (e: Exception) {
+                log("영상 저장 중 오류: ${e.message}")
+            } finally {
+                isSaving.set(false)
             }
         }
     }
 
-    /** Re-declara os types do FGS com o type de MICROFONE recomputado (fix de revisão final
-     * 2026-07-23): o type era computado UMA vez no onStartCommand — capture iniciada ANTES do
-     * grant de RECORD_AUDIO ficava sem o type até reiniciar o serviço (toda sessão de voz em
-     * background falhava no mic). Chamado pela MainActivity (foreground) quando o grant chega
-     * com a captura já rodando — startForeground de novo com a MESMA notificação é legal e
-     * só atualiza os types. */
-    fun refreshForegroundServiceTypes() {
-        val micType = if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
-        try {
-            startForeground(
-                NOTIF_ID,
-                buildNotification(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or micType,
-            )
-            Log.d(TAG, "FGS types atualizados (mic=${micType != 0})")
+    private fun exportToGallery(sourceFile: File, displayName: String): android.net.Uri? {
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/XrealReplay")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri
         } catch (e: Exception) {
-            Log.w(TAG, "Falha ao atualizar FGS types (inofensivo — vale no próximo start): ${e.message}")
+            resolver.delete(uri, null, null)
+            null
         }
     }
 
-    /** Ver Javadoc da classe ("Simetria startPipeline/stopPipeline", achado C1). Idempotente —
-     * chamar de novo com o pipeline já ativo é um no-op (evita duplicar a sessão do `handTracker`/
-     * `frameConverter` se [onStartCommand] rodar 2x, ex.: `START_STICKY` + `MainActivity`
-     * chamando `EyeCaptureService.start()` de novo com o serviço já rodando). */
     private fun startPipeline(freshBudget: Boolean = true) {
-        if (pipelineActive) {
-            Log.d(TAG, "startPipeline: pipeline já ativo — ignorando chamada duplicada")
-            return
-        }
+        if (pipelineActive) return
         pipelineActive = true
         cameraScanAttempts = 0
         framesSinceStreamStart = 0
-        reconnectNudgeSent = false // episódio de desconexão encerrado — rearma o aviso do poll
-        // Orçamento de restart NOVO só em inícios "de verdade" (usuário/attach/retryScan) — fix
-        // 4ª rodada 2026-07-23 em duas partes: (a) sem reset NENHUM, um esgotamento antigo
-        // deixava streamRestartAttempts >= MAX pra sempre (todo stall futuro ia direto pra
-        // ERROR); (b) com reset INCONDICIONAL, o próprio loop de auto-recuperação renovava o
-        // orçamento a cada ciclo (restart infinito com a câmera morta, sem nunca chegar no
-        // backoff). freshBudget=false nos restarts internos resolve os dois.
+        reconnectNudgeSent = false
         if (freshBudget) streamRestartAttempts = 0
 
-        // handTracker.start() recria a HandlerThread/Handler internos (ver Javadoc de
-        // HandTracker.start/stop). HandlerThread.start() + Handler(thread.looper) bloqueiam até o
-        // Looper existir, então workerHandler já não é nulo logo depois desta chamada retornar.
-        handTracker.start(this)
+        buttonListener?.stop()
+        buttonListener = XrealButtonListener(
+            onPacketLogged = { msg -> log(msg) },
+            onButtonTriggered = { saveReplayNow("안경 물리 버튼") }
+        ).apply { start() }
 
-        // Instância NOVA a cada sessão (ver comentário do campo) — a anterior, se existia, já
-        // foi `release()`ada em stopPipeline(). Consumido em [decoderFrameListener], na thread do
-        // decoder (ver Javadoc da classe, "Decode em modo ByteBuffer").
-        frameConverter = FrameConverter()
-
-        // Idem pro caminho MJPEG (só um dos dois alimenta o MediaPipe por sessão; os dois alocam
-        // seus buffers sob demanda no 1º frame, então criar ambos aqui não custa memória).
-        mjpegRgbaRing = RgbaBufferRing()
-
-        setState(PipelineState.CONNECTING_HID, "Conectando aos óculos...")
+        setState(PipelineState.CONNECTING_HID, "XREAL 안경 연결 중...")
         glassesConnection.start()
     }
 
-    /** Ver Javadoc da classe ("Simetria startPipeline/stopPipeline" e "Fence contra corrida",
-     * achados C1/I1). Idempotente — seguro chamar 2x seguidas (ex.: [onDestroy] depois de um
-     * [usbDetachReceiver] que já rodou isto). */
     private fun stopPipeline() {
         if (!pipelineActive) return
         pipelineActive = false
 
-        // Cancela o retry de scan ANTES de mais nada — sem isto, um retry já agendado podia
-        // disparar depois do teardown e recriar estado parcial (achado C1: "a 2s retry loop is
-        // never cancelled").
         controlHandler.removeCallbacks(findCameraRunnable)
-        // Idem para o restart de auto-recuperação: um teardown genuíno (cabo desconectado,
-        // onDestroy) NÃO deve deixar um startPipeline agendado disparar depois. O fluxo de
-        // auto-recuperação (onStreamStalled) chama stopPipeline() e SÓ ENTÃO reagenda, então o
-        // cancelamento aqui não atrapalha a recuperação — só barra restart após stop de verdade.
         controlHandler.removeCallbacks(streamRestartRunnable)
 
-        // Para a FONTE de frames primeiro: sem stream USB, nenhum access unit novo chega ao
-        // decoder a partir daqui.
+        buttonListener?.stop()
+        buttonListener = null
+
         uvcCameraHelper.stopStream()
-
-        // hevcDecoder.stop() faz join da thread do decoder (ver Javadoc de HevcDecoder.stop):
-        // quando retorna, nenhum onFrame/convert()/detectAsync-post novo está mais em voo. O
-        // mjpegDecoder segue a MESMA disciplina (join síncrono no stop): depois dele nenhum onFrame
-        // novo posta detectAsync. Só um dos dois existe por stream; o outro stop() é no-op seguro.
-        // Ambos ANTES do awaitWorkerDrain abaixo (mesmo ponto do fence): o join garante que não
-        // entram MPImages novos, e o awaitWorkerDrain drena os já enfileirados no HandTracker.
-        // No caminho MJPEG nada do anel do decoder sobrevive a este ponto: o que foi entregue ao
-        // MediaPipe é sempre uma CÓPIA feita dentro do onFrame (ver [mjpegFrameListener]).
-        hevcDecoder?.stop()
-        hevcDecoder = null
-        mjpegDecoder?.stop()
-        mjpegDecoder = null
         glassesConnection.stop()
-
-        // Fence (achado I1, REORDENADA no fix do SIGSEGV 2026-07-23): o dreno da HandlerThread
-        // do HandTracker precisa vir ANTES de frameConverter.release(). A ingestão do MediaPipe
-        // (nativeCreateCpuImage — memmove do buffer RGBA do FrameConverter) roda NAQUELA thread
-        // (detectAsync posta pra lá), não na thread do decoder — o join do decoder acima NÃO a
-        // cobre. Liberar os buffers nativos antes do dreno era exatamente o SEGV_MAPERR
-        // registrado em hardware às 01:05 de 23/07 (crash nativo em __memmove_aarch64 na thread
-        // "HandTracker").
-        awaitWorkerDrain()
-
-        frameConverter?.release()
-        frameConverter = null
-
-        // Mesmo ponto do fence, embora aqui não haja risco de use-after-free: os buffers do anel
-        // MJPEG são memória gerenciada, então uma ingestão em voo os mantém vivos sozinha.
-        mjpegRgbaRing?.release()
-        mjpegRgbaRing = null
-
-        // handTracker.stop() por ÚLTIMO: encerra a HandlerThread usada pela fence acima — se
-        // rodasse antes, awaitWorkerDrain não teria mais um Handler vivo pra postar a barreira.
-        handTracker.stop()
-    }
-
-    /** Ver Javadoc da classe ("Fence contra corrida", achado I1). Bloqueia a thread chamadora
-     * (a de controle — [stopPipeline] só é chamado dela) até a `HandlerThread` do [handTracker]
-     * processar uma barreira vazia, ou até [timeoutMs] esgotar (nunca trava [stopPipeline] pra
-     * sempre se o worker estiver preso por algum outro motivo — timeout generoso o bastante pra
-     * um `convert()`/`detectAsync` legítimo terminar, curto o bastante pra não travar
-     * perceptivelmente quem chama [stopPipeline] a partir de um `BroadcastReceiver`). */
-    private fun awaitWorkerDrain(timeoutMs: Long = 500L) {
-        val workerHandler = handTracker.workerHandler ?: return
-        val latch = CountDownLatch(1)
-        workerHandler.post { latch.countDown() }
-        try {
-            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                Log.w(TAG, "awaitWorkerDrain: timeout de ${timeoutMs}ms — seguindo mesmo assim")
-            }
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Log.w(TAG, "awaitWorkerDrain: interrompido", e)
-        }
     }
 
     private fun setState(newState: PipelineState, message: String) {
@@ -951,20 +428,17 @@ class EyeCaptureService : Service() {
 
     private val glassesListener = object : GlassesConnection.Listener {
         override fun onConnected(deviceName: String) {
-            setState(PipelineState.CAMERA_ENABLING, "Conectado: $deviceName — ativando câmera Eye...")
-            // Escalada (ver DEAD_STREAMS_FORCE_RECONFIGURE): depois de N streams natimortos, o
-            // atalho "uvc0 já ativa" está mentindo — força a reconfiguração/re-enumeração que
-            // reseta a câmera de verdade. Consome o contador ao escalar.
+            setState(PipelineState.CAMERA_ENABLING, "연결됨: $deviceName — Eye 카메라 활성화 중...")
             val force = consecutiveDeadStreams >= DEAD_STREAMS_FORCE_RECONFIGURE
             if (force) {
-                log("$consecutiveDeadStreams streams mortos jovens seguidos — forçando reconfiguração USB da câmera")
+                log("연속 스트림 중단 감지 — USB 강제 재구성 실행")
                 consecutiveDeadStreams = 0
             }
             glassesConnection.enableEyeCamera(forceReconfigure = force)
         }
 
         override fun onDisconnected() {
-            setState(PipelineState.IDLE, "Desconectado")
+            setState(PipelineState.IDLE, "연결 해제됨")
         }
 
         override fun onError(message: String) {
@@ -976,34 +450,21 @@ class EyeCaptureService : Service() {
         }
 
         override fun onCameraEnabled() {
-            log("Câmera ativada — aguardando 2ª permissão USB pós re-enumeração...")
-            // Chamado na thread "GlassesEnableCamera" — orquestração sempre na de controle.
+            log("카메라 활성화 완료 — UVC 스트림 탐색 중...")
             controlHandler.post { findAndStartCamera() }
         }
     }
 
-    /** Ver [CameraScanRetryPolicy] (achado Important I7) — antes deste fix, reagendava a si
-     * mesma PARA SEMPRE enquanto a câmera não fosse encontrada. Agora cobra um teto de
-     * [CameraScanRetryPolicy.MAX_ATTEMPTS] tentativas antes de desistir com `ERROR` e uma
-     * mensagem acionável (em vez de deixar a UI presa em "Procurando interface UVC..."
-     * indefinidamente). */
     private fun findAndStartCamera() {
-        // O pipeline pode ter sido derrubado (detach/stall) enquanto a thread de enableEyeCamera
-        // ainda corria — um onCameraEnabled atrasado não pode ressuscitar um scan órfão.
         if (!pipelineActive) return
-        setState(PipelineState.FINDING_CAMERA, "Procurando interface UVC...")
+        setState(PipelineState.FINDING_CAMERA, "Eye 카메라 인터페이스 탐색 중...")
         val device = uvcCameraHelper.findCamera()
         if (device == null) {
             cameraScanAttempts++
             if (CameraScanRetryPolicy.shouldRetry(cameraScanAttempts)) {
                 controlHandler.postDelayed(findCameraRunnable, CAMERA_SCAN_RETRY_DELAY_MS)
             } else {
-                setState(
-                    PipelineState.ERROR,
-                    "Câmera Eye não encontrada após $cameraScanAttempts tentativas — verifique " +
-                        "se os óculos estão conectados (cabo/porta USB) e se a câmera Eye foi " +
-                        "ativada pelo app oficial \"Glasses Control\"."
-                )
+                setState(PipelineState.ERROR, "Eye 카메라를 찾지 못했습니다. USB 케이블을 확인하세요.")
             }
             return
         }
@@ -1012,7 +473,7 @@ class EyeCaptureService : Service() {
         if (usbManager.hasPermission(device)) {
             uvcCameraHelper.startStream(device)
         } else {
-            setState(PipelineState.REQUESTING_CAMERA_PERMISSION, "Solicitando permissão USB (2/2)...")
+            setState(PipelineState.REQUESTING_CAMERA_PERMISSION, "카메라 USB 권한 요청 중 (2/2)...")
             pendingCameraDevice = device
             val permIntent = Intent(ACTION_CAMERA_USB_PERMISSION).apply { setPackage(packageName) }
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
@@ -1026,77 +487,24 @@ class EyeCaptureService : Service() {
         }
 
         override fun onStreamStarted() {
-            framesSinceStreamStart = 0 // contagem por-stream, pra decidir estabilidade (ver onFrameReceived)
-            // Bifurcação por formato ATIVO (ver Javadoc da classe, "Pipeline MJPEG — 7ª rodada"):
-            // o UvcCameraHelper já negociou e expôs em activeFormatSubtype qual formato a câmera vai
-            // entregar. MJPEG (0x06) e HEVC (0x10) têm decoders irmãos, mas caminhos de ENTREGA
-            // distintos (Bitmap já decodificado vs Image YUV a converter). Só um dos dois é criado
-            // por stream. Chamado na thread "UVC-Stream" — setState() já faz handler.post pra main.
-            if (uvcCameraHelper.activeFormatSubtype == 0x06) {
-                setState(PipelineState.STREAMING, "Streaming MJPEG...")
-                // Cada access unit é um JPEG completo (intra-only): sem parameter sets pra esperar.
-                // Dump dos 3 primeiros JPEGs por start() pra validar FOV/orientação via adb pull.
-                mjpegDecoder = MjpegDecoder(dumpDir = File(filesDir, "mjpeg-dump")).apply {
-                    // O MESMO throttle térmico/fps do caminho HEVC (shouldAcceptFrame), só que
-                    // ANTES de decodificar — de graça: frame excedente é descartado sem gastar CPU
-                    // no JPEG. Chamado na thread do decoder MJPEG (mesmo clock, uptimeMillis).
-                    frameGate = object : MjpegDecoder.FrameGate {
-                        override fun shouldDecode(nowMs: Long): Boolean = handTracker.shouldAcceptFrame(nowMs)
-                    }
-                    frameListener = mjpegFrameListener
-                    errorListener = mjpegErrorListener
-                    start()
-                }
-            } else {
-                setState(PipelineState.STREAMING, "Streaming — aguardando VPS/SPS/PPS...")
-                // Modo ByteBuffer: sem Surface/ImageReader — o decoder entrega cada frame via
-                // frameListener (ver Javadoc da classe, "Decode em modo ByteBuffer").
-                hevcDecoder = HevcDecoder().apply {
-                    // Achado Important I2 — ver Javadoc de HevcDecoder ("Erros visíveis"): sem isto
-                    // a UI ficava presa em STREAMING com tela preta se o decoder morresse. Chamado
-                    // na thread do decoder — setState() já faz handler.post pra main thread.
-                    errorListener = object : HevcDecoder.ErrorListener {
-                        override fun onError(message: String, fatal: Boolean) {
-                            if (fatal) {
-                                setState(PipelineState.ERROR, message)
-                            } else {
-                                log(message)
-                            }
-                        }
-                    }
-                    frameListener = decoderFrameListener
-                    start()
-                }
-            }
+            framesSinceStreamStart = 0
+            val modeName = if (uvcCameraHelper.activeFormatSubtype == 0x06) "MJPEG" else "HEVC"
+            setState(PipelineState.STREAMING, "3분 블랙박스 녹화 중 ($modeName 무디코딩 버퍼링)")
+            updateMainNotification("XREAL 3분 블랙박스 작동 중 ($modeName)")
         }
 
         override fun onStreamStopped() {
-            setState(PipelineState.IDLE, "Stream parado")
+            setState(PipelineState.IDLE, "스트림 중지됨")
         }
 
         override fun onError(message: String) {
             setState(PipelineState.ERROR, message)
         }
 
-        /** Stall do stream (a câmera Eye para de entregar bytes — soluço intermitente medido em
-         * hardware: acontece até no MEIO de um stream saudável, p.ex. após 5056 frames). Chamado
-         * na thread do stream — tudo agendado na [controlHandler] (nunca na main — ver
-         * [controlThread]). Duas rotas (2026-07-23, fix do "às vezes dá uma congelada"):
-         *
-         * - **Soft restart** (stream JÁ estava estável — [STREAM_STABLE_FRAME_COUNT]+ frames):
-         *   reinicia SÓ a camada UVC + decoder, imediatamente e sem derrubar HandTracker/
-         *   FrameConverter/sessão HID. Congelamento total ≈ 1s de detecção + ~0,5s de
-         *   re-negociação, contra ~4s do caminho antigo (teardown completo + 1,5s de delay +
-         *   handshake HID + re-init do MediaPipe).
-         * - **Full restart** (stall na ATIVAÇÃO, 0..89 frames): o caminho original — a ativação
-         *   emperrada às vezes precisa mesmo do ciclo completo de enableEyeCamera. */
         override fun onStreamStalled() {
             controlHandler.post {
                 if (!pipelineActive) return@post
 
-                // Escalada de câmera travada profundo (ver DEAD_STREAMS_FORCE_RECONFIGURE):
-                // morte JOVEM (antes de estabilizar) conta; só stream que chegou a estabilizar
-                // zera — o padrão de janela ruim é uma cascata de streams de 30-160 frames.
                 if (framesSinceStreamStart < STREAM_STABLE_FRAME_COUNT) {
                     consecutiveDeadStreams++
                 } else {
@@ -1104,14 +512,9 @@ class EyeCaptureService : Service() {
                 }
 
                 if (streamRestartAttempts >= MAX_STREAM_RESTART_ATTEMPTS) {
-                    // NÃO é mais um beco sem saída (fix 4ª rodada): ERROR terminal deixava a
-                    // captura morta pra sempre — nem religar a acessibilidade ressuscitava (o
-                    // watchdog vê o serviço vivo e não age). Agora derruba a sessão e agenda um
-                    // ciclo COMPLETO de startPipeline (que zera o orçamento) num backoff longo —
-                    // a câmera comprovadamente volta sozinha depois de engasgos longos.
                     setState(
                         PipelineState.ERROR,
-                        "A câmera não iniciou após ${MAX_STREAM_RESTART_ATTEMPTS} tentativas — nova tentativa em ${STREAM_ERROR_RETRY_DELAY_MS / 1000}s (ou desconecte e reconecte os óculos).",
+                        "카메라 스트림 응답 없음 — ${STREAM_ERROR_RETRY_DELAY_MS / 1000}초 후 자동 재시도합니다."
                     )
                     stopPipeline()
                     controlHandler.removeCallbacks(streamRestartRunnable)
@@ -1121,22 +524,15 @@ class EyeCaptureService : Service() {
                 streamRestartAttempts++
 
                 if (framesSinceStreamStart >= STREAM_STABLE_FRAME_COUNT) {
-                    log("Stream estável estagnou — soft restart do stream (tentativa $streamRestartAttempts/$MAX_STREAM_RESTART_ATTEMPTS)")
-                    uvcCameraHelper.stopStream() // a thread do stream já saiu do loop (join rápido)
-                    hevcDecoder?.stop() // decoder NOVO por stream (onStreamStarted cria outro)
-                    hevcDecoder = null
-                    mjpegDecoder?.stop() // idem — só um dos dois existe; o outro stop() é no-op
-                    mjpegDecoder = null
-                    setState(PipelineState.CAMERA_ENABLING, "Reconectando o stream da câmera...")
-                    // Settle antes de renegociar (ver SOFT_RESTART_SETTLE_MS) — reusa o
-                    // findCameraRunnable, que stopPipeline já sabe cancelar.
+                    log("스트림 일시 정지 — 소프트 재연결 ($streamRestartAttempts/$MAX_STREAM_RESTART_ATTEMPTS)")
+                    uvcCameraHelper.stopStream()
+                    setState(PipelineState.CAMERA_ENABLING, "카메라 스트림 재연결 중...")
                     controlHandler.removeCallbacks(findCameraRunnable)
                     controlHandler.postDelayed(findCameraRunnable, SOFT_RESTART_SETTLE_MS)
                     return@post
                 }
 
-                log("Stream não entregou frames — reiniciando ativação (tentativa $streamRestartAttempts/$MAX_STREAM_RESTART_ATTEMPTS)")
-                setState(PipelineState.CAMERA_ENABLING, "Reiniciando a câmera (tentativa $streamRestartAttempts)...")
+                log("프레임 수신 지연 — 카메라 재활성화 ($streamRestartAttempts/$MAX_STREAM_RESTART_ATTEMPTS)")
                 stopPipeline()
                 controlHandler.removeCallbacks(streamRestartRunnable)
                 controlHandler.postDelayed(streamRestartRunnable, STREAM_RESTART_DELAY_MS)
@@ -1148,206 +544,17 @@ class EyeCaptureService : Service() {
         }
 
         override fun onFrameReceived(data: ByteArray) {
-            // Só renova o orçamento de restart quando o stream provar ESTABILIDADE (não só o 1º GOP
-            // antes de travar) — senão um stream que sempre dá alguns frames e trava reiniciaria pra
-            // sempre. Ver STREAM_STABLE_FRAME_COUNT.
             if (framesSinceStreamStart < STREAM_STABLE_FRAME_COUNT) {
                 framesSinceStreamStart++
                 if (framesSinceStreamStart >= STREAM_STABLE_FRAME_COUNT) streamRestartAttempts = 0
             }
-            // Roteia pro decoder ATIVO. Só um dos dois é não-nulo por stream (bifurcação em
-            // onStreamStarted por activeFormatSubtype) — MJPEG e HEVC nunca coexistem, então as
-            // duas chamadas null-safe custam nada e mantêm o roteamento sem um branch extra.
-            mjpegDecoder?.onAccessUnit(data)
-            hevcDecoder?.onAccessUnit(data)
-        }
-    }
 
-    /**
-     * Roda na THREAD do decoder ([HevcDecoder.FrameListener.onFrame], ver Javadoc da classe
-     * "Decode em modo ByteBuffer"). A `image` chega como parâmetro (obtida via
-     * `MediaCodec.getOutputImage`) e é válida APENAS durante esta chamada — o decoder a fecha
-     * logo após retornar, então NÃO chamamos `image.close()` aqui e a consumimos de forma
-     * SÍNCRONA (convert copia os pixels pro buffer RGBA do pool).
-     *
-     * Throttle ANTES da conversão YUV->RGBA (`shouldAcceptFrame`, requisito do brief): frames
-     * excedentes são pulados sem gastar CPU convertendo (o decoder libera o buffer de saída
-     * assim que onFrame retorna).
-     */
-    private val decoderFrameListener = object : HevcDecoder.FrameListener {
-        override fun onFrame(image: Image) {
-            // frameConverter é de escopo de SESSÃO (ver campo) — pode já ter sido `release()`ado
-            // e nulado por stopPipeline(). A checagem é defensiva: stopPipeline() faz join da
-            // thread do decoder DENTRO de hevcDecoder.stop() ANTES de release()ar o frameConverter
-            // (ver "Fence contra corrida"), então na prática este callback nunca vê fc==null, mas
-            // custa nada garantir que nunca operamos num FrameConverter morto. NÃO fechar image
-            // (o decoder cuida disso).
-            val fc = frameConverter ?: return
-
-            val now = SystemClock.uptimeMillis()
-            if (!handTracker.shouldAcceptFrame(now)) return
-
-            try {
-                val converted = fc.convert(image)
-                val mpImage = ByteBufferImageBuilder(
-                    converted.rgba,
-                    converted.width,
-                    converted.height,
-                    MPImage.IMAGE_FORMAT_RGBA,
-                ).build()
-                handTracker.detectAsync(mpImage, now)
-
-                // Ver [previewFramesEnabled] — sem preview visível, nenhuma alocação de UI.
-                if (previewFramesEnabled) {
-                    val previewBitmap = previewBitmapFrom(converted)
-                    val conversionMs = fc.averageConversionMs
-                    handler.post { trackingListeners.forEach { it.onFrameConverted(previewBitmap, conversionMs) } }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Erro ao converter frame", e)
+            val ptsUs = SystemClock.elapsedRealtimeNanos() / 1000L
+            if (uvcCameraHelper.activeFormatSubtype == 0x06) {
+                replayBuffer.pushMjpegFrame(data, ptsUs)
+            } else {
+                replayBuffer.pushHevcAccessUnit(data, hevcNal, ptsUs)
             }
-        }
-    }
-
-    /**
-     * Bitmap NOVO por frame (não pooled, ao contrário dos buffers do [FrameConverter]):
-     * evita corrida entre esta thread (que escreveria os pixels) e a UI thread (que desenha o
-     * Bitmap anterior) caso reaproveitássemos um único Bitmap mutável entre as duas threads.
-     * É só o preview de debug — os buffers que alimentam o MediaPipe SÃO pooled (requisito do
-     * brief), este aqui é uma concessão deliberada à simplicidade/segurança da UI de debug.
-     */
-    private fun previewBitmapFrom(converted: FrameConverter.ConvertedFrame): Bitmap {
-        val bitmap = Bitmap.createBitmap(converted.width, converted.height, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(converted.rgba.duplicate())
-        return bitmap
-    }
-
-    /**
-     * Roda na THREAD do decoder MJPEG ([MjpegDecoder.FrameListener.onFrame], SÍNCRONO). O `bitmap`
-     * pertence ao anel interno do decoder e só é VÁLIDO durante esta chamada — o decoder o reutiliza
-     * (`inBitmap`) nos próximos frames, então NÃO o retemos nem chamamos `recycle()` nele.
-     *
-     * Sem etapa de conversão YUV->RGBA aqui (ao contrário do caminho HEVC): o JPEG já vira `Bitmap`
-     * ARGB_8888 no próprio decoder — só copiamos os pixels pro anel RGBA (ver [mpImageFrom]).
-     *
-     * O throttle térmico/fps NÃO é reavaliado aqui: já foi aplicado ANTES do decode via
-     * [MjpegDecoder.FrameGate] (shouldAcceptFrame), então todo frame que chega aqui já passou pelo
-     * portão — reavaliar seria decodificar de graça um frame pra descartar.
-     */
-    private val mjpegFrameListener = object : MjpegDecoder.FrameListener {
-        override fun onFrame(bitmap: Bitmap, timestampMs: Long) {
-            // Escopo de SESSÃO (ver campo): no teardown o anel pode já ter sido solto. Mesma
-            // checagem defensiva do frameConverter em [decoderFrameListener] — na prática nunca
-            // dispara (o join do mjpegDecoder.stop() vem antes), e descartar um frame durante o
-            // teardown não tem consequência.
-            val ring = mjpegRgbaRing ?: return
-            try {
-                handTracker.detectAsync(mpImageFrom(bitmap, ring), timestampMs)
-
-                // Ver [previewFramesEnabled] — sem preview visível, nenhuma alocação de UI. A CÓPIA
-                // é obrigatória: o bitmap do anel é reutilizado no próximo frame, então não pode ir
-                // pra main thread (que o desenharia depois). conversionMs=0.0: não há conversão.
-                if (previewFramesEnabled) {
-                    val previewCopy = Bitmap.createBitmap(bitmap)
-                    handler.post { trackingListeners.forEach { it.onFrameConverted(previewCopy, 0.0) } }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Erro ao processar frame MJPEG", e)
-            }
-        }
-    }
-
-    /**
-     * Embrulha o `bitmap` do anel do [MjpegDecoder] num [MPImage] SEM alocar por frame: copia os
-     * pixels (`copyPixelsToBuffer`, um memcpy) pro próximo buffer do [ring] e entrega esse buffer
-     * ao `ByteBufferImageBuilder` — o MESMO tipo de container que o caminho HEVC já usa.
-     * `Bitmap.Config.ARGB_8888` tem layout R,G,B,A em memória, que é exatamente
-     * `MPImage.IMAGE_FORMAT_RGBA` (o próprio MediaPipe faz esse mapeamento ao ingerir um Bitmap).
-     *
-     * ## Por que NÃO entregar o bitmap (nem uma cópia dele) pro `BitmapImageBuilder`
-     * `BitmapImageBuilder(b)` faz o `MPImage` DONO do bitmap: `MPImage.close()` — chamado por
-     * [HandTracker.onMediaPipeResult] no callback do MediaPipe — executa `Bitmap.recycle()` nele.
-     * Entregar o bitmap do anel direto reciclava o anel por baixo do decoder ("Cannot reuse a
-     * recycled Bitmap" a cada frame, visto em hardware — PR #1) e ainda entregava um slot que o
-     * decoder já podia ter sobrescrito, porque a ingestão do MediaPipe não roda aqui e sim na
-     * `HandlerThread` do [handTracker] (`detectAsync` posta pra lá). Entregar uma CÓPIA do bitmap
-     * conserta a corretude, mas alocava ~1MB POR FRAME a até 60fps — justamente a pressão de GC
-     * que o `inBitmap` do decoder existe pra evitar. Com o container de `ByteBuffer` o `close()` é
-     * no-op: o buffer volta pro anel e o custo por frame vira só o memcpy.
-     *
-     * ## Fallback: padding de linha
-     * `PacketCreator.createImage` assume `widthStep = width * 4` (e exige capacidade EXATA). Skia
-     * não põe padding em bitmaps ARGB_8888, mas se algum dispositivo devolver `rowBytes` maior,
-     * `copyPixelsToBuffer` copiaria o padding junto e a imagem sairia cisalhada — nesse caso
-     * caímos no caminho da cópia de bitmap (correto, só mais caro), logando UMA vez.
-     */
-    private fun mpImageFrom(bitmap: Bitmap, ring: RgbaBufferRing): MPImage {
-        if (bitmap.rowBytes != bitmap.width * 4) {
-            if (!loggedMjpegStrideFallback) {
-                loggedMjpegStrideFallback = true
-                Log.w(
-                    TAG,
-                    "Bitmap MJPEG com padding de linha (rowBytes=${bitmap.rowBytes}, " +
-                        "width=${bitmap.width}) — caindo na cópia de bitmap por frame",
-                )
-            }
-            return BitmapImageBuilder(Bitmap.createBitmap(bitmap)).build()
-        }
-
-        val buffer = ring.next(bitmap.width, bitmap.height)
-        bitmap.copyPixelsToBuffer(buffer)
-        buffer.rewind()
-        return ByteBufferImageBuilder(
-            buffer,
-            bitmap.width,
-            bitmap.height,
-            MPImage.IMAGE_FORMAT_RGBA,
-        ).build()
-    }
-
-    /**
-     * Erros do [MjpegDecoder] (chamado na thread do decoder MJPEG). Ver Javadoc da classe,
-     * "Pipeline MJPEG — 7ª rodada": o UvcCameraHelper NÃO enxerga falha de DECODE (só vê bytes
-     * fluindo pelo endpoint), então quem reage a um decode persistentemente quebrado é o serviço.
-     *
-     * `fatal=true` → na controlHandler (nunca na main — ver [controlThread]): rebaixa o formato
-     * ativo pro próximo candidato (MJPEG → HEVC 1080p → HEVC nativo) e reinicia a sessão pelo MESMO
-     * caminho do full restart interno do [uvcListener.onStreamStalled] (stopPipeline +
-     * streamRestartRunnable com [STREAM_RESTART_DELAY_MS]). Assim o usuário ganha o HEVC funcional
-     * em segundos, sem intervenção, em vez de a UI morrer em ERROR. `fatal=false` → só log.
-     */
-    private val mjpegErrorListener = object : MjpegDecoder.ErrorListener {
-        override fun onError(message: String, fatal: Boolean) {
-            if (!fatal) {
-                log(message)
-                return
-            }
-            controlHandler.post {
-                if (!pipelineActive) return@post
-                Log.e(TAG, "Decode MJPEG fatal — rebaixando formato e reiniciando a sessão: $message")
-                uvcCameraHelper.demoteActiveFormat("decode MJPEG falhou persistentemente: $message")
-                stopPipeline()
-                controlHandler.removeCallbacks(streamRestartRunnable)
-                controlHandler.postDelayed(streamRestartRunnable, STREAM_RESTART_DELAY_MS)
-            }
-        }
-    }
-
-    private val handTrackerResultListener = object : HandTracker.ResultListener {
-        override fun onResult(result: HandTracker.Result) {
-            handler.post { trackingListeners.forEach { it.onHandResult(result) } }
-        }
-
-        override fun onHandLost() {
-            handler.post { trackingListeners.forEach { it.onHandLost() } }
-        }
-    }
-
-    private val handTrackerErrorHandler = object : HandTracker.ErrorHandler {
-        override fun onError(error: RuntimeException) {
-            val message = error.message ?: error.toString()
-            Log.e(TAG, "Erro de tracking: $message", error)
-            handler.post { trackingListeners.forEach { it.onTrackingError(message) } }
         }
     }
 
@@ -1356,7 +563,7 @@ class EyeCaptureService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:capture").apply {
             setReferenceCounted(false)
-            acquire() // sem timeout — decisão documentada no Javadoc da classe ("Wakelock", T5)
+            acquire()
         }
     }
 
@@ -1375,8 +582,6 @@ class EyeCaptureService : Service() {
                     NotificationManager.IMPORTANCE_LOW
                 )
             )
-            // IMPORTANCE_HIGH de propósito — ver comentário de NOTIF_CHANNEL_ID_USB_DETACHED
-            // (fix de revisão da T5: é a importância do CANAL que governa heads-up/full-screen).
             manager.createNotificationChannel(
                 NotificationChannel(
                     NOTIF_CHANNEL_ID_USB_DETACHED,
@@ -1387,17 +592,38 @@ class EyeCaptureService : Service() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.notif_capture_text))
+            .setContentTitle("XREAL 3분 블랙박스")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentIntent(openIntent)
             .setOngoing(true)
             .build()
     }
 
-    /** Ver Javadoc da classe ("Reconexão USB", Tarefa 5) — notificação full-screen-intent
-     * pedindo pro usuário tocar pra reabrir a `MainActivity` e retomar o wizard de reconexão. */
+    private fun updateMainNotification(text: String) {
+        runCatching {
+            NotificationManagerCompat.from(this).notify(NOTIF_ID, buildNotification(text))
+        }
+    }
+
+    private fun notifySaved(fileName: String, seconds: Int) {
+        val notif = NotificationCompat.Builder(this, NOTIF_CHANNEL_ID_USB_DETACHED)
+            .setContentTitle("XREAL 블랙박스 저장 완료 (${seconds}초)")
+            .setContentText("갤러리 Movies/XrealReplay/$fileName")
+            .setSmallIcon(android.R.drawable.ic_menu_save)
+            .setAutoCancel(true)
+            .build()
+        runCatching {
+            NotificationManagerCompat.from(this).notify(NOTIF_ID_SAVED, notif)
+        }
+    }
+
     private fun notifyDisconnected() {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -1414,15 +640,11 @@ class EyeCaptureService : Service() {
             .setFullScreenIntent(pendingIntent, true)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
-            // O poll de presença pode re-postar esta notificação (mesmo ID) — alerta sonoro/
-            // heads-up só na primeira, atualizações ficam silenciosas na bandeja.
             .setOnlyAlertOnce(true)
             .build()
 
-        try {
+        runCatching {
             NotificationManagerCompat.from(this).notify(NOTIF_ID_USB_DETACHED, notification)
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Sem permissão POST_NOTIFICATIONS pra avisar desconexão USB", e)
         }
     }
 }
