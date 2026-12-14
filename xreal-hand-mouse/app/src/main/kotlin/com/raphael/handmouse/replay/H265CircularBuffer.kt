@@ -100,7 +100,6 @@ class H265CircularBuffer(
                 totalBytes = 0L
                 mode = StreamMode.MJPEG
             }
-            // 약 24fps(41ms 간격)로 간격 조절해 3분치 RAM 점유율 최적화
             if (lastMjpegAcceptedUs > 0L && (ptsUs - lastMjpegAcceptedUs) < 41_000L) {
                 return
             }
@@ -162,9 +161,10 @@ class H265CircularBuffer(
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 2048, 1512)
             format.setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
 
-            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val trackIdx = muxer.addTrack(format)
-            muxer.start()
+            val mp4Muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mp4Muxer
+            val trackIdx = mp4Muxer.addTrack(format)
+            mp4Muxer.start()
 
             val basePts = snapshot[firstKeyIdx].ptsUs
             val info = MediaCodec.BufferInfo()
@@ -176,9 +176,9 @@ class H265CircularBuffer(
                 info.size = frame.data.size
                 info.presentationTimeUs = (frame.ptsUs - basePts).coerceAtLeast(0L)
                 info.flags = if (frame.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                muxer.writeSampleData(trackIdx, buf, info)
+                mp4Muxer.writeSampleData(trackIdx, buf, info)
             }
-            muxer.stop()
+            mp4Muxer.stop()
             true
         } catch (e: Exception) {
             Log.e(TAG, "HEVC MP4 덤프 실패: ${e.message}", e)
@@ -192,8 +192,8 @@ class H265CircularBuffer(
     private fun dumpMjpegToMp4(outputFile: File, snapshot: List<BufferedFrame>): Boolean {
         val firstBmp = BitmapFactory.decodeByteArray(snapshot[0].data, 0, snapshot[0].data.size)
             ?: return false
-        val width = (firstBmp.width and 0xFFFFFFF0).coerceAtLeast(320)
-        val height = (firstBmp.height and 0xFFFFFFF0).coerceAtLeast(240)
+        val width = (firstBmp.width and -16).coerceAtLeast(320)
+        val height = (firstBmp.height and -16).coerceAtLeast(240)
         firstBmp.recycle()
 
         var encoder: MediaCodec? = null
@@ -206,12 +206,14 @@ class H265CircularBuffer(
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
 
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val inputSurface = encoder.createInputSurface()
-            encoder.start()
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = codec
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val inputSurface = codec.createInputSurface()
+            codec.start()
 
-            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mp4Muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mp4Muxer
             var trackIdx = -1
             var muxerStarted = false
             val bufferInfo = MediaCodec.BufferInfo()
@@ -219,28 +221,28 @@ class H265CircularBuffer(
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) {
-                    encoder.signalEndOfInputStream()
+                    codec.signalEndOfInputStream()
                 }
                 while (true) {
-                    val outIdx = encoder.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
                     if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
-                            trackIdx = muxer.addTrack(encoder.outputFormat)
-                            muxer.start()
+                            trackIdx = mp4Muxer.addTrack(codec.outputFormat)
+                            mp4Muxer.start()
                             muxerStarted = true
                         }
                     } else if (outIdx >= 0) {
-                        val encodedData = encoder.getOutputBuffer(outIdx)
+                        val encodedData = codec.getOutputBuffer(outIdx)
                         if (encodedData != null && bufferInfo.size > 0 && muxerStarted &&
                             (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
                         ) {
                             encodedData.position(bufferInfo.offset)
                             encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                            muxer.writeSampleData(trackIdx, encodedData, bufferInfo)
+                            mp4Muxer.writeSampleData(trackIdx, encodedData, bufferInfo)
                         }
-                        encoder.releaseOutputBuffer(outIdx, false)
+                        codec.releaseOutputBuffer(outIdx, false)
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                     }
                 }
@@ -255,7 +257,7 @@ class H265CircularBuffer(
                 drainEncoder(false)
             }
             drainEncoder(true)
-            if (muxerStarted) muxer.stop()
+            if (muxerStarted) mp4Muxer.stop()
             muxerStarted
         } catch (e: Exception) {
             Log.e(TAG, "MJPEG MP4 변환 실패: ${e.message}", e)
